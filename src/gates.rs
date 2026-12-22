@@ -132,7 +132,17 @@ impl Circuit {
     }
 
     /// Like `decoder`, but only builds the first `count` output lines.
+    /// Big decoders are built in two halves (row and column), as in real
+    /// memory chips: fewer transistors, and far less switching.
     pub fn decoder_n(&mut self, sel: &[Node], count: usize) -> Vec<Node> {
+        if sel.len() > 3 {
+            let half = sel.len() / 2;
+            let low = self.decoder(&sel[..half]);
+            let high = self.decoder_n(&sel[half..], count.div_ceil(low.len()).min(1 << (sel.len() - half)));
+            return (0..count)
+                .map(|value| self.and(low[value % low.len()], high[value / low.len()]))
+                .collect();
+        }
         let inverted: Vec<Node> = sel.iter().map(|&s| self.not(s)).collect();
         (0..count)
             .map(|value| {
@@ -177,6 +187,22 @@ impl Circuit {
             carry = c;
         }
         (sum, carry)
+    }
+
+    /// Like `adder`, but also returns the carry out of every bit, so the CPU
+    /// can take its carry flag from whichever bit is currently the top one.
+    pub fn adder_carries(&mut self, a: &[Node], b: &[Node], cin: Node) -> (Bus, Bus) {
+        assert_eq!(a.len(), b.len());
+        let mut carry = cin;
+        let mut sum = Vec::with_capacity(a.len());
+        let mut carries = Vec::with_capacity(a.len());
+        for i in 0..a.len() {
+            let (s, c) = self.full_adder(a[i], b[i], carry);
+            sum.push(s);
+            carries.push(c);
+            carry = c;
+        }
+        (sum, carries)
     }
 
     // ----- memory -----

@@ -1,14 +1,15 @@
-; Prints Fibonacci numbers until the next one would not fit in the CPU's width.
-    ldi r1, 0           ; previous
-    ldi r2, 1           ; current
+.bits 4
+; Prints Fibonacci numbers until the next one would not fit in .bits bits.
+; Change .bits to 32 or 128 to see it go further.
+    mov  r1, #0             ; previous
+    mov  r2, #1             ; current
 loop:
-    out r1
-    mov r3, r1
-    add r3, r2          ; next = previous + current
-    jc  done            ; carry means it overflowed
-    mov r1, r2
-    mov r2, r3
-    jmp loop
+    putn r1
+    adds r3, r1, r2         ; next = previous + current
+    bhs  done               ; carry set: it overflowed
+    mov  r1, r2
+    mov  r2, r3
+    b    loop
 done:
-    out r2
+    putn r2
     hlt

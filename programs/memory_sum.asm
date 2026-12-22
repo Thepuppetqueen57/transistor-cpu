@@ -1,24 +1,28 @@
-; Stores the first six squares in data memory, then loads and adds them.
-; Needs at least 6 bits. Expected output: 55 (0+1+4+9+16+25).
-; Memory is addressed through the X register: [x+offset].
-    ldx 0               ; X = i
-    ldi r2, 0           ; i*i
-    ldi r3, 1           ; 2i+1
+.bits 6
+; Stores the first six squares in data memory, then adds them up. Prints 55.
+    mov  a0, #table
+    mov  r2, #0             ; i*i
+    mov  r3, #1             ; 2i+1
+    mov  a1, #6
 fill:
-    st  [x], r2         ; ram[i] = i*i
-    add r2, r3          ; (i+1)^2 = i^2 + 2i + 1
-    addi r3, 2
-    addx 1
-    cmpx 6
-    jnz fill
+    str  r2, [a0]
+    add  r2, r2, r3         ; (i+1)^2 = i^2 + 2i + 1
+    add  r3, r3, #2
+    add  a0, a0, #1
+    sub  a1, a1, #1
+    cbnz a1, fill
 
-    ldi r4, 0           ; total
-    ldx 0
+    mov  r4, #0             ; total
+    mov  a1, #0             ; index
 sum:
-    ld  r2, [x]
-    add r4, r2
-    addx 1
-    cmpx 6
-    jnz sum
-    out r4
+    mov  a0, #table
+    ldr  r2, [a0, a1]
+    add  r4, r4, r2
+    add  a1, a1, #1
+    cmp  a1, #6
+    blt  sum
+    putn r4
     hlt
+
+.data
+table: .space 6

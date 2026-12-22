@@ -1,202 +1,199 @@
+.bits native
 ; Built-in calculator for numbers of any size, split into chunks.
+; It works at the CPU's own width ("native"), and needs one more constant:
+;   limbs = chunks per operand, each `bits` wide
+; Chunks are stored least significant first, and carries travel from one to
+; the next through the C flag. Loops count down with `sub` + `cbnz`, which
+; leave the flags alone.
 ;
-; Assembled with two constants:  bits  = width of the CPU's registers
-;                                limbs = chunks per operand (each `bits` wide)
-; A number is stored as `limbs` chunks, least significant first, exactly the
-; way a 64-bit CPU stores a 128-bit integer as two 64-bit halves. Carries and
-; borrows travel from chunk to chunk through the carry flag.
-;
-; Input ports : A chunks 0..limbs-1, B chunks limbs..2*limbs-1,
-;               then 2*limbs = low bit of the operation, 2*limbs+1 = high bit
-;               (0 add, 1 subtract, 2 multiply, 3 divide)
-; Output      : one flag, then 2*limbs result chunks.
-;               flag = 1 means negative (subtract) or divide by zero.
-;               add: sum (limbs+1 chunks)   sub: |a-b|   mul: product
-;               div: quotient chunks, then remainder chunks
-;
-; Data memory:  A at 0, B at limbs, result P at 2*limbs (2*limbs chunks),
-;               one spare word at 4*limbs.  X points at a chunk, Y counts bits.
-; Registers:    r0 = 0, r5 = output flag
+; Input ports : A in 0..limbs-1, B in limbs..2*limbs-1, then 2*limbs = low bit
+;               of the operation, 2*limbs+1 = high bit (0 + 1 - 2 * 3 /)
+; Output      : one flag (negative, or divide by zero), then 2*limbs chunks
+; Memory      : A at 0, B at limbs, result P at 2*limbs, spare word at 4*limbs
+; Registers   : r0 = 0, r5 = flag, a0 = chunk, a1 = chunk count, a2 = bit count
 
 start:
-    ldi r0, 0
-    ldx 0
-copy:                           ; copy both operands from the ports into memory
-    in  r1, [x+0]
-    st  [x+0], r1
-    addx 1
-    cmpx limbs*2
-    jnz copy
-    in  r1, limbs*2             ; operation, low bit
-    in  r2, limbs*2+1           ; operation, high bit
-    cmpi r2, 0
-    jnz mul_or_div
-    cmpi r1, 0
-    jnz sub_
+    mov  a0, #0
+copy:                           ; ports -> memory
+    in   r1, a0
+    str  r1, [a0]
+    add  a0, a0, #1
+    cmp  a0, #limbs*2
+    bne  copy
+    in   r1, #limbs*2           ; operation, low bit
+    in   r2, #limbs*2+1         ; operation, high bit
+    cbnz r2, mul_or_div
+    cbnz r1, subtract
 
 add_:                           ; P = A + B
-    ldx 0
-    cmp r0, r0                  ; clear the carry
+    mov  a0, #0
+    mov  a1, #limbs
+    adds r0, r0, #0             ; clear the carry
 add_loop:
-    ld  r1, [x+0]
-    ld  r2, [x+limbs]
-    adc r1, r2
-    st  [x+limbs*2], r1
-    addx 1                      ; X, Y and cmpx never disturb the carry
-    cmpx limbs
-    jnz add_loop
-    ldi r1, 0
-    adc r1, r0                  ; the carry out becomes one more chunk
-    st  [x+limbs*2], r1
-    jmp emit
+    ldr  r1, [a0]
+    ldr  r2, [a0, #limbs]
+    adcs r1, r1, r2
+    str  r1, [a0, #limbs*2]
+    add  a0, a0, #1
+    sub  a1, a1, #1
+    cbnz a1, add_loop
+    adc  r1, r0, r0             ; the carry out becomes one more chunk
+    str  r1, [a0, #limbs*2]
+    b    emit
 
-sub_:                           ; P = A - B, then negate if it went below zero
-    ldx 0
-    cmp r0, r0                  ; clear the borrow
+subtract:                       ; P = A - B, negated if it went below zero
+    mov  a0, #0
+    mov  a1, #limbs
+    cmp  r0, r0                 ; C = 1: no borrow
 sub_loop:
-    ld  r1, [x+0]
-    ld  r2, [x+limbs]
-    sbc r1, r2
-    st  [x+limbs*2], r1
-    addx 1
-    cmpx limbs
-    jnz sub_loop
-    jnc emit                    ; no borrow: result is already right
-    ldi r5, 1
-    ldx 0
-    cmp r0, r0
+    ldr  r1, [a0]
+    ldr  r2, [a0, #limbs]
+    sbcs r1, r1, r2
+    str  r1, [a0, #limbs*2]
+    add  a0, a0, #1
+    sub  a1, a1, #1
+    cbnz a1, sub_loop
+    bhs  emit                   ; no borrow: already right
+    mov  r5, #1
+    mov  a0, #0
+    mov  a1, #limbs
+    cmp  r0, r0
 neg_loop:                       ; P = 0 - P
-    ldi r2, 0
-    ld  r1, [x+limbs*2]
-    sbc r2, r1
-    st  [x+limbs*2], r2
-    addx 1
-    cmpx limbs
-    jnz neg_loop
-    jmp emit
+    ldr  r1, [a0, #limbs*2]
+    sbcs r1, r0, r1
+    str  r1, [a0, #limbs*2]
+    add  a0, a0, #1
+    sub  a1, a1, #1
+    cbnz a1, neg_loop
+    b    emit
 
 mul_or_div:
-    cmpi r1, 0
-    jnz div_
+    cbnz r1, divide
 
-mul_:                           ; P = A * B, one multiplier bit at a time
-    ldy limbs*bits
-mul_next_bit:
-    ldx 0                       ; P = P * 2
-    cmp r0, r0
+multiply:                       ; P = A * B by shift and add
+    mov  a2, #limbs*bits
+mul_bit:
+    mov  a0, #0                 ; P = P * 2
+    mov  a1, #limbs*2
+    adds r0, r0, #0
 mul_shift_p:
-    ld  r1, [x+limbs*2]
-    adc r1, r1
-    st  [x+limbs*2], r1
-    addx 1
-    cmpx limbs*2
-    jnz mul_shift_p
-    ldx 0                       ; B = B * 2, top bit falls into the carry
-    cmp r0, r0
+    ldr  r1, [a0, #limbs*2]
+    adcs r1, r1, r1
+    str  r1, [a0, #limbs*2]
+    add  a0, a0, #1
+    sub  a1, a1, #1
+    cbnz a1, mul_shift_p
+    mov  a0, #0                 ; B = B * 2, top bit falls into C
+    mov  a1, #limbs
+    adds r0, r0, #0
 mul_shift_b:
-    ld  r1, [x+limbs]
-    adc r1, r1
-    st  [x+limbs], r1
-    addx 1
-    cmpx limbs
-    jnz mul_shift_b
-    jnc mul_done_bit            ; that multiplier bit was 0
-    ldx 0                       ; P = P + A
-    cmp r0, r0
-mul_add_a:
-    ld  r1, [x+limbs*2]
-    ld  r2, [x+0]
-    adc r1, r2
-    st  [x+limbs*2], r1
-    addx 1
-    cmpx limbs
-    jnz mul_add_a
-mul_carry:                      ; push the carry through the upper chunks
-    ld  r1, [x+limbs*2]
-    adc r1, r0
-    st  [x+limbs*2], r1
-    addx 1
-    cmpx limbs*2
-    jnz mul_carry
-mul_done_bit:
-    djnz mul_next_bit
-    jmp emit
+    ldr  r1, [a0, #limbs]
+    adcs r1, r1, r1
+    str  r1, [a0, #limbs]
+    add  a0, a0, #1
+    sub  a1, a1, #1
+    cbnz a1, mul_shift_b
+    blo  mul_next               ; that multiplier bit was 0
+    mov  a0, #0                 ; P = P + A
+    mov  a1, #limbs
+    adds r0, r0, #0
+mul_add:
+    ldr  r1, [a0, #limbs*2]
+    ldr  r2, [a0]
+    adcs r1, r1, r2
+    str  r1, [a0, #limbs*2]
+    add  a0, a0, #1
+    sub  a1, a1, #1
+    cbnz a1, mul_add
+    mov  a1, #limbs             ; push the carry through the upper chunks
+mul_carry:
+    ldr  r1, [a0, #limbs*2]
+    adcs r1, r1, r0
+    str  r1, [a0, #limbs*2]
+    add  a0, a0, #1
+    sub  a1, a1, #1
+    cbnz a1, mul_carry
+mul_next:
+    sub  a2, a2, #1
+    cbnz a2, mul_bit
+    b    emit
 
-div_:                           ; long division: P = (remainder : quotient)
-    ldx 0
-    ldi r2, 0
-div_check:                      ; is B zero?
-    ld  r1, [x+limbs]
-    or  r2, r1
-    addx 1
-    cmpx limbs
-    jnz div_check
-    cmpi r2, 0
-    jnz div_copy_a
-    ldi r5, 1
-    jmp emit
-div_copy_a:                     ; quotient register starts as the dividend
-    ldx 0
-div_copy_loop:
-    ld  r1, [x+0]
-    st  [x+limbs*2], r1
-    addx 1
-    cmpx limbs
-    jnz div_copy_loop
-    ldy limbs*bits
-div_next_bit:                   ; shift (remainder : quotient) left by one bit
-    ldx 0
-    cmp r0, r0
+divide:                         ; long division: P = (remainder : quotient)
+    mov  a0, #0
+    mov  r2, #0
+check:                          ; is B zero?
+    ldr  r1, [a0, #limbs]
+    orr  r2, r2, r1
+    add  a0, a0, #1
+    cmp  a0, #limbs
+    bne  check
+    cbnz r2, div_start
+    mov  r5, #1
+    b    emit
+div_start:                      ; the quotient starts as the dividend
+    mov  a0, #0
+div_copy:
+    ldr  r1, [a0]
+    str  r1, [a0, #limbs*2]
+    add  a0, a0, #1
+    cmp  a0, #limbs
+    bne  div_copy
+    mov  a2, #limbs*bits
+div_bit:                        ; shift (remainder : quotient) left one bit
+    mov  a0, #0
+    mov  a1, #limbs*2
+    adds r0, r0, #0
 div_shift:
-    ld  r1, [x+limbs*2]
-    adc r1, r1
-    st  [x+limbs*2], r1
-    addx 1
-    cmpx limbs*2
-    jnz div_shift
-    ldi r1, 0
-    adc r1, r0                  ; bit shifted out of the remainder
-    st  [x+limbs*2], r1         ; keep it in the spare word
-    ldx 0                       ; try remainder = remainder - B
-    cmp r0, r0
-div_sub:
-    ld  r1, [x+limbs*3]
-    ld  r2, [x+limbs]
-    sbc r1, r2
-    st  [x+limbs*3], r1
-    addx 1
-    cmpx limbs
-    jnz div_sub
-    jnc div_keep                ; it fit
-    ld  r1, [x+limbs*3]         ; borrowed, but fine if a bit overflowed out
-    cmpi r1, 0
-    jnz div_keep
-    ldx 0                       ; didn't fit: put B back
-    cmp r0, r0
+    ldr  r1, [a0, #limbs*2]
+    adcs r1, r1, r1
+    str  r1, [a0, #limbs*2]
+    add  a0, a0, #1
+    sub  a1, a1, #1
+    cbnz a1, div_shift
+    adc  r1, r0, r0             ; bit shifted out of the remainder
+    mov  a0, #0
+    str  r1, [a0, #limbs*4]
+    mov  a1, #limbs
+    cmp  r0, r0
+div_sub:                        ; try remainder = remainder - B
+    ldr  r1, [a0, #limbs*3]
+    ldr  r2, [a0, #limbs]
+    sbcs r1, r1, r2
+    str  r1, [a0, #limbs*3]
+    add  a0, a0, #1
+    sub  a1, a1, #1
+    cbnz a1, div_sub
+    bhs  div_keep               ; it fitted
+    mov  a0, #0
+    ldr  r1, [a0, #limbs*4]     ; borrowed, but fine if a bit overflowed out
+    cbnz r1, div_keep
+    mov  a1, #limbs             ; did not fit: put B back
+    adds r0, r0, #0
 div_restore:
-    ld  r1, [x+limbs*3]
-    ld  r2, [x+limbs]
-    adc r1, r2
-    st  [x+limbs*3], r1
-    addx 1
-    cmpx limbs
-    jnz div_restore
-    jmp div_done_bit
-div_keep:                       ; it fit: this quotient bit is 1
-    ldx 0
-    ld  r1, [x+limbs*2]
-    addi r1, 1
-    st  [x+limbs*2], r1
-div_done_bit:
-    djnz div_next_bit
+    ldr  r1, [a0, #limbs*3]
+    ldr  r2, [a0, #limbs]
+    adcs r1, r1, r2
+    str  r1, [a0, #limbs*3]
+    add  a0, a0, #1
+    sub  a1, a1, #1
+    cbnz a1, div_restore
+    b    div_next
+div_keep:                       ; this quotient bit is 1
+    mov  a0, #0
+    ldr  r1, [a0, #limbs*2]
+    orr  r1, r1, #1
+    str  r1, [a0, #limbs*2]
+div_next:
+    sub  a2, a2, #1
+    cbnz a2, div_bit
 
-emit:                           ; send the flag, then every result chunk
-    out r5
-    ldx 0
+emit:
+    putn r5
+    mov  a0, #0
 emit_loop:
-    ld  r1, [x+limbs*2]
-    out r1
-    addx 1
-    cmpx limbs*2
-    jnz emit_loop
+    ldr  r1, [a0, #limbs*2]
+    putn r1
+    add  a0, a0, #1
+    cmp  a0, #limbs*2
+    bne  emit_loop
     hlt

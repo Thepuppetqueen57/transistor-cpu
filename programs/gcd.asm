@@ -1,25 +1,21 @@
-; Greatest common divisor of input ports 0 and 1 (Euclid, by subtraction).
-    in  r1, 0
-    in  r2, 1
-    cmpi r1, 0
-    jz  a_zero
-    cmpi r2, 0
-    jz  b_zero
+.bits 8
+; Greatest common divisor of number inputs 0 and 1:  --in 48,18
+    in   r1, #0
+    in   r2, #1
+    cbz  r1, second
+    cbz  r2, first
 loop:
-    cmp r1, r2
-    jz  done
-    jc  smaller         ; r1 < r2
-    sub r1, r2
-    jmp loop
+    cmp  r1, r2
+    beq  first
+    blo  smaller
+    sub  r1, r1, r2
+    b    loop
 smaller:
-    sub r2, r1
-    jmp loop
-done:
-    out r1
+    sub  r2, r2, r1
+    b    loop
+first:
+    putn r1
     hlt
-a_zero:
-    out r2
-    hlt
-b_zero:
-    out r1
+second:
+    putn r2
     hlt

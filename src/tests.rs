@@ -1,0 +1,240 @@
+use super::*;
+use crate::asm::{max_value, PROGRAM_WORDS, RAM_WORDS};
+use crate::cpu::Io;
+use std::collections::VecDeque;
+
+#[derive(Default)]
+struct Test {
+    input: VecDeque<u8>,
+    text: Vec<u8>,
+    numbers: Vec<u128>,
+}
+
+impl Io for Test {
+    fn getc(&mut self, _wait: bool) -> Option<u8> {
+        self.input.pop_front()
+    }
+    fn putc(&mut self, byte: u8) {
+        self.text.push(byte);
+    }
+    fn putn(&mut self, value: u128) {
+        self.numbers.push(value);
+    }
+    fn sleep(&mut self, _milliseconds: u16) {}
+}
+
+fn run_on(cpu: &mut Cpu, source: &str, inputs: &[u128], typed: &str) -> (Run, Test) {
+    let program = assemble(source, cpu.bits).unwrap();
+    cpu.load(&program);
+    let mut io = Test { input: typed.bytes().collect(), ..Test::default() };
+    let run = cpu.run(inputs, Some(100_000), &mut io, |_| {});
+    assert!(run.halted, "did not halt");
+    (run, io)
+}
+
+fn numbers(cpu: &mut Cpu, source: &str, inputs: &[u128]) -> Vec<u128> {
+    run_on(cpu, source, inputs, "").1.numbers
+}
+
+#[test]
+fn example_programs() {
+    let mut cpu = Cpu::new(8);
+    assert_eq!(numbers(&mut cpu, include_str!("../programs/fibonacci.asm"), &[]), [0, 1, 1, 2, 3, 5, 8, 13]);
+    assert_eq!(numbers(&mut cpu, include_str!("../programs/memory_sum.asm"), &[]), [55]);
+    for (a, b, g) in [(48, 18, 6), (17, 5, 1), (0, 5, 5), (7, 0, 7), (200, 150, 50)] {
+        assert_eq!(numbers(&mut cpu, include_str!("../programs/gcd.asm"), &[a, b]), [g]);
+    }
+    assert_eq!(
+        numbers(&mut cpu, include_str!("../programs/primes.asm"), &[30]),
+        [2, 3, 5, 7, 11, 13, 17, 19, 23, 29]
+    );
+    let (_, io) = run_on(&mut cpu, include_str!("../programs/rot13.asm"), &[], "Hello, World!");
+    assert_eq!(io.text, b"Uryyb, Jbeyq!");
+    let (_, io) = run_on(&mut cpu, include_str!("../programs/keys.asm"), &[], "dsq");
+    assert!(io.text.ends_with(b"\x1b[22;1H"));
+    assert!(String::from_utf8_lossy(&io.text).contains("\x1b[6;11H@"));
+}
+
+#[test]
+fn guessing_game() {
+    let mut cpu = Cpu::new(8);
+    // the first Enter is seen at once, so the secret is 1
+    let (_, io) = run_on(&mut cpu, include_str!("../programs/guess.asm"), &[], "\n50\n1\n");
+    let text = String::from_utf8(io.text).unwrap();
+    assert!(text.ends_with("Your guess? Too high.\nYour guess? Correct!\n"), "{text}");
+}
+
+#[test]
+fn text_io_on_a_one_bit_cpu() {
+    let mut cpu = Cpu::new(1);
+    let (_, io) = run_on(&mut cpu, include_str!("../programs/hello.asm"), &[], "Ada\n");
+    assert_eq!(io.text, b"What is your name? Hello, Ada!\n");
+}
+
+#[test]
+fn width_rule() {
+    let src = ".bits 4\n hlt";
+    for bits in [1, 2, 3] {
+        assert!(assemble(src, bits).err().unwrap().contains("at least 4 bits"));
+    }
+    for bits in [4, 5, 64, 128] {
+        assert!(assemble(src, bits).is_ok());
+    }
+    assert!(assemble("hlt", 8).err().unwrap().contains(".bits"));
+    assert!(assemble("mov r0, #1\n.bits 4", 8).is_err(), ".bits must come first");
+}
+
+/// Every data instruction and every condition, compared with Rust, for a
+/// program of one width running on CPUs of that width and wider.
+#[test]
+fn same_results_on_every_wider_cpu() {
+    const OPS: [&str; 12] = ["adds", "adcs", "subs", "sbcs", "rsbs", "ands", "orrs", "eors", "bics", "lsls", "lsrs", "asrs"];
+    const CONDITIONS: [&str; 14] = ["eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le"];
+    for (width, cpus) in [(4usize, [4usize, 8, 33]), (8, [8, 16, 128]), (20, [20, 32, 64])] {
+        let mut body = String::new();
+        for op in OPS {
+            // start every operation from C = 1
+            body += &format!("cmp r0, r0\n {op} r3, r1, r2\n putn r3\n bl flags\n");
+        }
+        body += "cmp r1, r2\n";
+        for (i, c) in CONDITIONS.iter().enumerate() {
+            body += &format!("b{c} yes{i}\n putn #0\n b no{i}\n yes{i}: putn #1\n no{i}:\n");
+        }
+        // flags -> number NZCV without disturbing them
+        let mut flags = String::from("flags: mov r4, #0\n");
+        for (c, v) in [("mi", 8), ("eq", 4), ("hs", 2), ("vs", 1)] {
+            flags += &format!("b{c} set{v}\n b next{v}\n set{v}: orr r4, r4, #{v}\n next{v}:\n");
+        }
+        let source = format!(".bits {width}\n in r1, #0\n in r2, #1\n{body}hlt\n{flags}putn r4\n ret\n");
+
+        let max = max_value(width);
+        let sign = max / 2 + 1;
+        let pairs = [(0, 0), (1, 1), (sign, 1), (sign - 1, max), (max, max), (5, 3), (3, 5), (max - 2, 2)];
+        let mut machines: Vec<Cpu> = cpus.iter().map(|&b| Cpu::new(b)).collect();
+        for (a, b) in pairs {
+            let mut want = Vec::new();
+            let flags = |r: u128, c: bool, v: bool| {
+                ((r & sign != 0) as u128) << 3 | ((r == 0) as u128) << 2 | (c as u128) << 1 | v as u128
+            };
+            let add = |x: u128, y: u128| {
+                let full = x + y + 1 - 1;
+                let r = full & max;
+                let v = (x ^ r) & (y ^ r) & sign != 0;
+                (r, full > max, v)
+            };
+            let adc = |x: u128, y: u128| {
+                let full = x + y + 1;
+                let r = full & max;
+                (r, full > max, (x ^ r) & (y ^ r) & sign != 0)
+            };
+            let shift = b;
+            for op in OPS {
+                let (r, c, v) = match op {
+                    "adds" => add(a, b),
+                    "adcs" => adc(a, b),
+                    "subs" | "sbcs" => adc(a, !b & max),
+                    "rsbs" => adc(b, !a & max),
+                    // logic keeps C (1) and V from the previous compare (0)
+                    "ands" => (a & b, true, false),
+                    "orrs" => (a | b, true, false),
+                    "eors" => (a ^ b, true, false),
+                    "bics" => (a & !b, true, false),
+                    _ => {
+                        let n = shift.min(200) as usize;
+                        let bit = |i: usize| i < width && a >> i & 1 == 1;
+                        let negative = a & sign != 0;
+                        let r = match op {
+                            "lsls" if n < width => a << n & max,
+                            "lsrs" if n < width => a >> n,
+                            "asrs" if n < width => (a >> n) | if negative { max & !(max >> n) } else { 0 },
+                            "asrs" if negative => max,
+                            _ => 0,
+                        };
+                        let c = if n == 0 {
+                            true
+                        } else {
+                            match op {
+                                "lsls" => n <= width && bit(width - n),
+                                "lsrs" => bit(n - 1),
+                                _ => bit(n - 1) || (n > width && negative),
+                            }
+                        };
+                        (r, c, false)
+                    }
+                };
+                want.push(r);
+                want.push(flags(r, c, v));
+            }
+            let signed = |x: u128| (x ^ sign) as i128;
+            let (sa, sb) = (signed(a), signed(b));
+            let (difference, _, overflow) = adc(a, !b & max);
+            let negative = difference & sign != 0;
+            for holds in [
+                a == b, a != b, a >= b, a < b, negative, !negative, overflow, !overflow,
+                a > b, a <= b, sa >= sb, sa < sb, sa > sb, sa <= sb,
+            ] {
+                want.push(holds as u128);
+            }
+            for cpu in &mut machines {
+                let got = numbers(cpu, &source, &[a, b]);
+                assert_eq!(got, want, "{width}-bit program on {}-bit CPU, a={a} b={b}", cpu.bits);
+            }
+        }
+    }
+}
+
+#[test]
+fn stack_calls_data_and_big_constants() {
+    let src = ".bits 128
+        ldr r1, =0x123456789abcdef00000000000000001
+        putn r1
+        ldr r2, =-2
+        putn r2
+        mov r3, #-1
+        putn r3
+        mov a0, #values
+        ldr r4, [a0, #1]
+        putn r4
+        mov r5, #7
+        mov r6, #9
+        bl swap
+        putn r5
+        putn r6
+        putn sp
+        hlt
+    swap:
+        push {r5, r6, lr}
+        pop {r6}
+        pop {r5, pc}
+        .data
+    values: .word 1, 340282366920938463463374607431768211455";
+    let mut cpu = Cpu::new(128);
+    // push stores r5 lowest, so this leaves r6 = 7 and r5 = 9
+    assert_eq!(
+        numbers(&mut cpu, src, &[]),
+        [0x123456789abcdef00000000000000001, u128::MAX - 1, u128::MAX, u128::MAX, 9, 7, RAM_WORDS as u128]
+    );
+}
+
+#[test]
+fn data_is_fresh_each_run() {
+    let mut cpu = Cpu::new(8);
+    let write = ".bits 8\n mov a0, #100\n ldr r1, [a0]\n putn r1\n mov r1, #9\n str r1, [a0]\n hlt";
+    assert_eq!(numbers(&mut cpu, write, &[]), [0]);
+    assert_eq!(numbers(&mut cpu, write, &[]), [0]);
+}
+
+#[test]
+fn assembler_errors() {
+    let bad = |src: &str| assemble(&format!(".bits 4\n{src}"), 8).err().unwrap_or_default();
+    assert!(bad("foo r1").contains("unknown instruction"));
+    assert!(bad("mov r1, #16").contains("does not fit in 4 bits"));
+    assert!(bad("mov r9, #1").contains("not a register"));
+    assert!(bad("b nowhere").contains("nowhere"));
+    assert!(bad("x:\nx:\nhlt").contains("twice"));
+    assert!(bad("getc r1").contains("8 bits"));
+    assert!(bad("hlt\nbad op").starts_with("line 3"));
+    assert!(bad(&"nop\n".repeat(PROGRAM_WORDS + 1)).contains("instructions"));
+    assert!(bad(".data\n.space 9999").contains("data memory"));
+    assert!(assemble(".bits 8\n putc #';' ; comment\n .data\n .asciz \"a;b,c\"", 8).is_ok());
+}

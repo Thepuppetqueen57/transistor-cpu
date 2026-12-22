@@ -4,7 +4,7 @@
 //! `programs/calc.asm` running on the transistor CPU.
 
 use crate::asm::{assemble_with, max_value, Program};
-use crate::cpu::{Cpu, MAX_BITS};
+use crate::cpu::{Cpu, Io, MAX_BITS};
 
 pub const SOURCE: &str = include_str!("../programs/calc.asm");
 
@@ -22,7 +22,7 @@ pub struct Answer {
     /// How many chunks each operand was split into.
     pub chunks: usize,
     pub program: Program,
-    pub cycles: u32,
+    pub cycles: u64,
     pub switch_events: u64,
 }
 
@@ -106,13 +106,28 @@ pub fn decimal(chunks: &[u128], bits: usize) -> String {
     digits.iter().rev().map(|d| (b'0' + d) as char).collect()
 }
 
+/// Collects the numbers the calculator program prints.
+#[derive(Default)]
+struct Numbers(Vec<u128>);
+
+impl Io for Numbers {
+    fn getc(&mut self, _wait: bool) -> Option<u8> {
+        None
+    }
+    fn putc(&mut self, _byte: u8) {}
+    fn putn(&mut self, value: u128) {
+        self.0.push(value);
+    }
+    fn sleep(&mut self, _milliseconds: u16) {}
+}
+
 /// Assemble the calculator for just enough chunks, load it into the CPU's
 /// program memory, feed it the two numbers and run it.
 pub fn calculate(cpu: &mut Cpu, a: u128, b: u128, operation: Operation) -> Answer {
     let bits = cpu.bits;
     let n = bit_length(a | b).div_ceil(bits).max(1);
     let program = assemble_with(SOURCE, bits, &[("limbs", n as u128)]).expect("built-in calculator");
-    cpu.load(&program.words);
+    cpu.load(&program);
 
     let op = operation as u128;
     let mut ports = vec![0u128; cpu.port_count()];
@@ -123,11 +138,12 @@ pub fn calculate(cpu: &mut Cpu, a: u128, b: u128, operation: Operation) -> Answe
     ports[2 * n] = op & 1;
     ports[2 * n + 1] = op >> 1;
 
-    let run = cpu.run(&ports, 20_000_000, |_| {});
+    let mut out = Numbers::default();
+    let run = cpu.run(&ports, Some(20_000_000), &mut out, |_| {});
     assert!(run.halted, "calculator program never halted");
-    assert_eq!(run.outputs.len(), 2 * n + 1);
-    let flag = run.outputs[0] != 0;
-    let chunks = &run.outputs[1..];
+    assert_eq!(out.0.len(), 2 * n + 1);
+    let flag = out.0[0] != 0;
+    let chunks = &out.0[1..];
     let text = match operation {
         Operation::Add => decimal(&chunks[..n + 1], bits),
         Operation::Sub => format!("{}{}", if flag { "-" } else { "" }, decimal(&chunks[..n], bits)),

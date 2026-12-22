@@ -2,89 +2,129 @@
 
 A programmable 1 to 128 bit computer simulated at the transistor level. No dependencies.
 Every transistor is an individual object; program memory, data memory,
-registers and the ALU are all built from them. You write assembly, the
-assembler turns it into machine code, and that code is loaded into the
-transistor-built program memory and executed.
+registers and the ALU are all built from them. You write ARM-style assembly,
+the assembler turns it into machine code, and that code is loaded into the
+transistor-built memory and executed.
 
 ```
-cargo run --release                          # asks for the bit width, then a prompt
-cargo run --release -- --bits 8 prog.asm     # assemble and run a file
-cargo run --release -- --bits 8 --in 48,18 --trace programs/gcd.asm
-cargo run --release -- --bits 8 "1000 * 1000"   # built-in calculator, one sum (any size up to 128 bits)
-cargo run --release -- --netlist             # list every transistor
-cargo test --release                         # ~2 minutes
-cargo test --release -- --ignored            # also 128-bit operands on wide CPUs (slow)
+cargo run --release                             # asks for the bit width, then a prompt
+cargo run --release -- programs/hello.asm       # run a program on the CPU it asks for
+cargo run --release -- --bits 64 prog.asm       # run it on a wider CPU
+cargo run --release -- --in 48,18 --trace programs/gcd.asm
+cargo run --release -- --bits 8 "1000 * 1000"   # built-in calculator, one sum
+cargo run --release -- --netlist                # list every transistor
+cargo test --release                            # ~3 minutes
+cargo test --release -- --ignored               # also 128-bit operands on wide CPUs (slow)
 ```
 
-Options: `--bits N` (1 to 128, default 16 when not asking), `--in A,B,C,D` (input
-ports), `--trace` (print each instruction and the registers before it runs),
-`--limit N` (stop after N cycles, default 20000).
+Options: `--bits N` (1 to 128), `--in A,B,C` (number inputs), `--trace`,
+`--limit N` (stop after N cycles; there is no limit by default).
+A program's output goes to stdout; load messages, trace and the register
+summary go to stderr.
 
-At the calculator prompt: `load FILE`, `asm` (type a program, end with `end`), `run`,
-`in A B C D`, `trace on|off`, `limit N`, `list`, `help`, `quit`. A line starting
-with a digit, like `7/3`, runs the built-in calculator program.
+At the prompt: `load FILE`, `asm` (type a program, end with `end`), `run`,
+`in A B C`, `trace on|off`, `limit N|off`, `list`, `help`, `quit`. A line
+starting with a digit, like `7/3`, runs the built-in calculator.
 
-## The machine
+## Program width: `.bits`
 
-- Registers `r0` to `r7`, each N bits wide (N = 1 to 128). All start at 0 on every run.
-- Two 8-bit index registers, `X` and `Y`, whatever N is. `X` points into data
-  memory and `Y` counts loops. They are what lets even a 1-bit CPU work on
-  numbers stored as many chunks.
-- Program memory: 256 instructions of 16 bits. Unused words are `hlt`.
-- Data memory: addressed as `X + offset` (offset 0 to 255). Its size depends on
-  N: `max(16, 4*chunks+1)` words of N bits, where `chunks` is how many N-bit
-  pieces a 128-bit number needs (capped at 60). Cleared at the start of every run.
-- Flags: **Z** (result was zero) and **C** (carry out; after a subtraction or
-  compare it means *borrow*, i.e. the first number was smaller, unsigned).
-- Input ports (set with `--in` / `in`): `2*chunks + 2` of them, at least 4.
-  An output (`out`) that prints each value as it is sent.
-- Numbers are unsigned, 0 to 2^N - 1; arithmetic wraps and sets C.
+Every program starts with `.bits N` (1 to 128). It runs on any CPU with N bits
+or more, and is refused on anything narrower.
 
-## Numbers bigger than the CPU
+It also behaves the same everywhere. The loader tells the chip the program's
+width, and the CPU does data arithmetic, shifts and flags at exactly that
+width. A `.bits 4` program on a 128-bit CPU still wraps at 15.
 
-A CPU only adds N bits at a time, so a bigger number is split into N-bit
-chunks, least significant first, the way a 64-bit CPU keeps a 128-bit integer
-as two halves. `add` then `adc` pass the carry from chunk to chunk; `sub` and
-`sbc` do the same with borrows. `X`, `Y`, `addx`, `cmpx` and `djnz` never touch
-the carry flag, so a loop over chunks can keep a carry alive from one pass to
-the next. The calculator (`programs/calc.asm`) uses this to add, subtract,
-multiply (shift and add) and divide (long division) numbers of up to 128 bits
-on any CPU width, for example 1000*1000 on an 8-bit CPU (2 chunks) or
-12345*6789 on a 4-bit one. Narrow CPUs take 60 chunks at most, so a 1-bit CPU
-handles up to 60-bit numbers and a 2-bit CPU up to 120.
+## Registers
+
+| registers | width | use |
+|---|---|---|
+| `r0` - `r7` | the program's `.bits` | data |
+| `a0` - `a5` | 16 bits, on every CPU | addresses, characters, counters |
+| `sp`, `lr` | 16 bits | stack pointer, return address |
+
+The `a` registers are why a 1-bit program can still print text and call
+subroutines. Which width an instruction uses is decided by its first
+(destination) register. Values moved into an `r` register are cut to `.bits`.
+
+Flags are ARM's **N Z C V**. As on ARM, only `cmp`, `cmn`, `tst` and
+instructions ending in `s` change them, and after a subtraction C=1 means *no*
+borrow.
+
+Memory is 1024 instructions of 32 bits, plus a separate 512 words of data
+(each at least 16 bits). The stack starts at the top of data memory and grows down.
 
 ## Instructions
 
-| instruction | effect | flags |
+`op2` is a register or `#number` (up to 65535).
+
+| instruction | effect |
+|---|---|
+| `mov rd, op2` / `mvn rd, op2` | copy / copy inverted (`movs`, `mvns` set N Z) |
+| `add` `adc` `sub` `sbc` `rsb` `rd, rn, op2` | arithmetic (`rsb` is op2 - rn) |
+| `and` `orr` `eor` `bic` `rd, rn, op2` | logic (`bic` is rn AND NOT op2) |
+| `lsl` `lsr` `asr` `rd, rn, op2` | shifts |
+| `cmp` `cmn` `tst` `rn, op2` | set flags only |
+| `ldr rd, [rn]` / `[rn, #off]` / `[rn, rm]` | load from data memory |
+| `str rd, [...]` | store to data memory |
+| `b label` | jump |
+| `beq bne bhs blo bmi bpl bvs bvc bhi bls bge blt bgt ble` | conditional jumps |
+| `cbz rn, label` / `cbnz rn, label` | jump if zero / not zero, flags untouched |
+| `bl label` / `bx rm` / `ret` | call, jump to register, return |
+| `hlt` | stop |
+
+Add `s` to an arithmetic, logic or shift instruction to set the flags. With two
+operands the destination is also the first source: `add r0, #1`.
+
+Built by the assembler from the above: `nop`, `neg`, `push {r0, r2-r4, lr}`,
+`pop {r0, r2-r4, pc}`, and `ldr rd, =value` for constants of any size.
+`push` and `pop` with `pc` overwrite `lr`, so save it if you still need it.
+
+There is no hardware multiply or divide; do them in software, as `calc.asm` does.
+
+## Input and output
+
+| instruction | effect |
+|---|---|
+| `getc rd` | wait for one byte. C=1 if one arrived, C=0 at end of input |
+| `pollc rd` | same, but don't wait: C=0 if nothing has been typed |
+| `putc op2` | write one byte (`putc #'A'`, `putc a0`) |
+| `putn op2` | write a number in decimal, then a newline |
+| `sleep op2` | pause for that many milliseconds |
+| `in rd, op2` | read number input port op2 (set with `--in`) |
+
+Below `.bits 8`, read characters into an `a` register. `pollc` cannot tell "end
+of input" from "nothing yet", so programs that wait on it need a real keyboard.
+
+Put `.raw` in a program to get key presses one at a time without echo (needs a
+Unix-like terminal with `stty`). Ctrl-C stops it and restores the terminal.
+Colours and cursor movement are ANSI codes: `\e` in a string.
+
+## Assembler syntax
+
+- Comments start with `;` or `//`. Labels end with `:`.
+- `.data` / `.text` switch sections. In `.data`: `.word`, `.byte`, `.space n`,
+  `.ascii "..."`, `.asciz "..."` (ends with 0). One byte per word.
+- `.equ name, value` defines a constant. `bits` and `max` are predefined.
+- Numbers: `10`, `0x1f`, `0b101`, `'a'`, and expressions with `+ - *`.
+
+## Examples (`programs/`)
+
+| file | `.bits` | shows |
 |---|---|---|
-| `ldi rd, n` | rd = n (0 to 255, must fit in N bits) | |
-| `mov rd, rs` | rd = rs | |
-| `add rd, rs` / `adc rd, rs` | rd += rs (adc also adds C) | Z C |
-| `sub rd, rs` / `sbc rd, rs` | rd -= rs (sbc also subtracts C) | Z C |
-| `addi rd, n` / `subi rd, n` | add or subtract an immediate | Z C |
-| `cmp rd, rs` / `cmpi rd, n` | subtract but only set flags | Z C |
-| `and` / `or` / `xor rd, rs` | bitwise | Z, C=0 |
-| `not rd` | rd = ~rd | Z, C=0 |
-| `shr rd` | rd >>= 1, C = bit shifted out | Z C |
-| `ld rd, [x+n]` / `st [x+n], rd` | read / write data memory at X + n | |
-| `ldx n` / `addx n` / `ldy n` | X = n, X += n (wraps at 256), Y = n | |
-| `cmpx n` | Z = (X == n); carry untouched | Z |
-| `djnz label` | Y -= 1; jump if Y is not 0 | |
-| `in rd, port` / `in rd, [x+n]` | rd = input port n, or port X + n (n up to 127) | |
-| `out rd` | send rd to the output | |
-| `jmp` `jz` `jnz` `jc` `jnc` `ja` `jbe` `label` | jumps (`ja` = unsigned above, `jbe` = below or equal) | |
-| `hlt` | stop | |
+| `hello` | 1 | text input and output, a subroutine |
+| `rot13` | 8 | a filter for piped text |
+| `guess` | 8 | a game: stack, number parsing, random numbers |
+| `keys` | 8 | real-time keyboard control with `.raw` |
+| `fibonacci`, `gcd`, `primes`, `memory_sum` | 4 - 8 | arithmetic and memory |
+| `calc` | native | the built-in big-number calculator |
 
-Shorthands: `inx`, `dex`, `nop`, `shl rd`, `inc rd`, `dec rd`, `clr rd`, `tst rd`, and the
-jump names `je` `jne` `jb` (= `jc`) `jae` (= `jnc`). The constants `bits`
-(the width) and `max` (largest number) can be used as numbers, and so can
-expressions like `4*bits+1`. Numbers can be written `0x1f` or `0b101`. Comments start with `;`. Labels end with `:`.
+## Limits
 
-After `cmp a, b`: equal -> `jz`; a < b -> `jc`; a >= b -> `jnc`; a > b -> `ja`.
-
-Examples are in `programs/`: `fibonacci`, `gcd`, `primes`, `memory_sum`, and
-`calc` (the built-in big-number calculator; the CPU has no multiplier or
-divider, so it multiplies by shift-and-add and divides by long division).
+Any terminal program is possible only within the memory above and the terminal:
+there are no files or command-line arguments. The simulator is also slow, on the
+order of a couple of thousand instructions per second on an 8-bit CPU and several
+times slower at 128 bits, so keep interactive programs small.
 
 ## Files
 
@@ -92,13 +132,15 @@ divider, so it multiplies by shift-and-add and divides by long division).
 |---|---|
 | `src/sim.rs` | NMOS/PMOS transistors, wires, and the switch-level solver |
 | `src/gates.rs` | CMOS gates, muxes, decoder, adder, latches, flip-flops, memory |
-| `src/cpu.rs` | registers, ALU, flags, program counter, decoder, memories |
+| `src/cpu.rs` | registers, ALU, shifter, flags, program counter, memories |
 | `src/asm.rs` | the assembler |
+| `src/console.rs` | terminal input and output |
 | `src/calc.rs` | calculator front end |
-| `src/main.rs` | command line, prompt and tests |
+| `src/main.rs` | command line and prompt |
+| `src/tests.rs` | tests |
 
 Everything the CPU does comes from transistors switching. Ordinary Rust only
 simulates the switches, flips the clock and input pins, writes programs in
-through the loader pins, and reads the output wires.
+through the loader pins, reads the output wires and drives the terminal.
 
 This is a logical switch model: it does not simulate voltages or timing.

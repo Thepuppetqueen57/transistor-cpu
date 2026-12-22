@@ -3,39 +3,50 @@
 //! One instruction runs per clock cycle:
 //!   PC -> program memory -> decoder -> registers -> ALU/memory -> write back
 //!
-//! Besides the eight N-bit registers there are two small 8-bit index
-//! registers, X and Y, whose size does not depend on N. X points into data
-//! memory and Y counts loops, so even a 1-bit CPU can walk through a long
-//! number stored as many N-bit chunks.
+//! There are two kinds of register. r0-r7 are data registers, as wide as the
+//! CPU. a0-a5, sp and lr are address registers, always 16 bits, so even a
+//! 1-bit CPU can point at memory, call subroutines and handle characters.
+//!
+//! A program says how many bits it was written for. The `mask` pins carry
+//! that width into the chip, which then does data arithmetic, flags and
+//! write-back at exactly that width, however wide the CPU really is.
 
 use crate::asm::*;
 use crate::gates::Bus;
 use crate::sim::{Circuit, Node, GND, VDD};
 
 pub const MAX_BITS: usize = 128;
-pub const REGISTERS: usize = 8;
-const INDEX_BITS: usize = 8;
+pub const REGISTERS: usize = 16;
+const ADDR_BITS: usize = 16;
 
 /// How many `bits`-wide chunks the calculator may need for one operand:
-/// enough for 128 bits, but never more than 60 so memory stays addressable.
+/// enough for 128 bits, but never more than 60.
 pub fn max_chunks(bits: usize) -> usize {
     128usize.div_ceil(bits).min(60)
 }
 
-/// Number of input ports. Operand A, operand B and the operation need
-/// 2 * chunks + 2; there are never fewer than 4.
+/// Number of number-input ports (`in`).
 pub fn port_count(bits: usize) -> usize {
     2 * max_chunks(bits) + 2
 }
 
-/// Data memory size in words.
-pub fn ram_words(bits: usize) -> usize {
-    (4 * max_chunks(bits) + 1).max(16)
+/// Everything outside the chip that a program can talk to.
+pub trait Io {
+    /// The next input byte. With `wait`, block until there is one; without,
+    /// return `None` straight away if nothing has been typed.
+    fn getc(&mut self, wait: bool) -> Option<u8>;
+    fn putc(&mut self, byte: u8);
+    fn putn(&mut self, value: u128);
+    fn sleep(&mut self, milliseconds: u16);
+    /// True if the user asked to stop the program.
+    fn interrupted(&self) -> bool {
+        false
+    }
 }
 
 pub struct Cpu {
     pub circuit: Circuit,
-    /// Width of the registers, ALU, data memory and number inputs.
+    /// Width of the data registers and number inputs.
     pub bits: usize,
     phi1: Node,
     phi2: Node,
@@ -44,36 +55,60 @@ pub struct Cpu {
     prog_write: Node,
     prog_addr: Bus,
     prog_data: Bus,
+    // data memory loader pins
+    data_select: Node,
+    data_write: Node,
+    data_addr: Bus,
+    data_value: Bus,
+    /// Which bits the loaded program uses: the low `.bits` pins are high.
+    mask: Bus,
     ports: Vec<Bus>,
+    // terminal input
+    in_byte: Bus,
+    in_valid: Node,
+    want_getc: Node,
+    want_pollc: Node,
     // wires we look at from outside
     pc: Bus,
     registers: Vec<Bus>,
-    x: Bus,
-    y: Bus,
-    flag_z: Node,
-    flag_c: Node,
+    flags: [Node; 4], // N Z C V
     halted: Node,
     out_reg: Bus,
+    out_num: Node,
+    out_sleep: Node,
     out_toggle: Node,
-    /// What program memory currently holds (so identical loads can be skipped).
-    loaded: Option<Vec<u16>>,
+    /// What program memory currently holds.
+    words: Vec<u32>,
+    data: Vec<u128>,
 }
 
 /// What happened during one run.
 pub struct Run {
-    /// Every value the program sent with `out`, in order.
-    pub outputs: Vec<u128>,
     pub halted: bool,
-    pub cycles: u32,
+    pub cycles: u64,
     pub switch_events: u64,
     pub registers: [u128; REGISTERS],
+    pub negative: bool,
     pub zero: bool,
     pub carry: bool,
+    pub overflow: bool,
+}
+
+/// OR over `i` of (`one_hot[i]` AND `bus[i]`): pick one bit out of a bus.
+fn pick(c: &mut Circuit, one_hot: &[Node], bus: &[Node]) -> Node {
+    let terms: Vec<Node> = one_hot.iter().zip(bus).map(|(&s, &b)| c.and(s, b)).collect();
+    c.or_all(&terms)
+}
+
+fn extend(bus: &[Node], width: usize) -> Bus {
+    (0..width).map(|i| bus.get(i).copied().unwrap_or(GND)).collect()
 }
 
 impl Cpu {
     pub fn new(bits: usize) -> Self {
         assert!((1..=MAX_BITS).contains(&bits), "bits must be 1 to {MAX_BITS}");
+        // width of the internal buses
+        let w = bits.max(ADDR_BITS);
         let mut c = Circuit::new();
 
         // ----- pins -----
@@ -82,19 +117,28 @@ impl Cpu {
         let reset = c.input();
         let prog_write = c.input();
         let prog_addr = c.inputs(PC_BITS);
-        let prog_data = c.inputs(16);
+        let prog_data = c.inputs(32);
+        let data_select = c.input();
+        let data_write = c.input();
+        let data_addr = c.inputs(RAM_BITS);
+        let data_value = c.inputs(w);
+        let mask = c.inputs(bits);
         let ports: Vec<Bus> = (0..port_count(bits)).map(|_| c.inputs(bits)).collect();
+        let in_byte = c.inputs(8);
+        let in_valid = c.input();
         let running = c.not(reset);
 
         // ----- state (outputs first, so logic can read them) -----
         let pc = c.wires(PC_BITS);
-        let registers: Vec<Bus> = (0..REGISTERS).map(|_| c.wires(bits)).collect();
-        let x = c.wires(INDEX_BITS);
-        let y = c.wires(INDEX_BITS);
-        let flag_z = c.node();
-        let flag_c = c.node();
+        let registers: Vec<Bus> = (0..REGISTERS)
+            .map(|r| c.wires(if r < 8 { bits } else { ADDR_BITS }))
+            .collect();
+        let flags = [c.node(), c.node(), c.node(), c.node()];
+        let [flag_n, flag_z, flag_c, flag_v] = flags;
         let halted = c.node();
-        let out_reg = c.wires(bits);
+        let out_reg = c.wires(w);
+        let out_num = c.node();
+        let out_sleep = c.node();
         let out_toggle = c.node();
 
         // ----- program memory: written by the loader pins, read by the PC -----
@@ -103,159 +147,243 @@ impl Cpu {
         let program_words = c.memory(&prog_write_lines, &prog_data);
         let fetch_lines = c.decoder(&pc);
         let instruction = c.and_or(&fetch_lines, &program_words);
-        let imm: Bus = instruction[0..8].to_vec();
-        let rs: Bus = instruction[5..8].to_vec();
-        let rd: Bus = instruction[8..11].to_vec();
-        let opcode: Bus = instruction[11..16].to_vec();
+        let imm: Bus = instruction[0..16].to_vec();
+        let rm: Bus = instruction[0..4].to_vec();
+        let rd: Bus = instruction[16..20].to_vec();
+        let rn: Bus = instruction[20..24].to_vec();
+        let use_imm = instruction[24];
+        let set_flags = instruction[25];
+        let opcode: Bus = instruction[26..32].to_vec();
 
         // ----- decode -----
-        let op = c.decoder(&opcode);
-        let is = |code: u16| op[code as usize];
-        let group = |c: &mut Circuit, codes: &[u16]| -> Node {
+        let op = c.decoder_n(&opcode, OP_COUNT);
+        let is = |code: u32| op[code as usize];
+        let group = |c: &mut Circuit, codes: &[u32]| -> Node {
             let nodes: Vec<Node> = codes.iter().map(|&k| is(k)).collect();
             c.or_all(&nodes)
         };
-        let add_like = group(&mut c, &[OP_ADD, OP_ADC, OP_ADDI]);
-        let sub_like = group(&mut c, &[OP_SUB, OP_SBC, OP_CMP, OP_SUBI, OP_CMPI]);
-        let arith = c.or(add_like, sub_like);
-        let logic = group(&mut c, &[OP_AND, OP_OR, OP_XOR, OP_NOT]);
-        let shr = is(OP_SHR);
-        let alu_any = c.or_all(&[arith, logic, shr]);
-        let uses_imm = group(&mut c, &[OP_ADDI, OP_SUBI, OP_CMPI]);
-        let alu_writes = group(
+        let memory_op = group(&mut c, &[OP_LDR, OP_STR]);
+        let adding = group(&mut c, &[OP_ADD, OP_ADC, OP_CMN, OP_LDR, OP_STR]);
+        let subtracting = group(&mut c, &[OP_SUB, OP_SBC, OP_RSB, OP_CMP]);
+        let arith = c.or(adding, subtracting);
+        let shifting = group(&mut c, &[OP_LSL, OP_LSR, OP_ASR]);
+        let and_like = group(&mut c, &[OP_AND, OP_TST]);
+        let input_op = group(&mut c, &[OP_GETC, OP_POLLC]);
+        let output_op = group(&mut c, &[OP_PUTC, OP_PUTN, OP_SLEEP]);
+        let writes = group(
             &mut c,
-            &[OP_ADD, OP_ADC, OP_SUB, OP_SBC, OP_AND, OP_OR, OP_XOR, OP_NOT, OP_SHR, OP_ADDI, OP_SUBI],
+            &[
+                OP_MOV, OP_MVN, OP_ADD, OP_ADC, OP_SUB, OP_SBC, OP_RSB, OP_AND, OP_ORR, OP_EOR,
+                OP_BIC, OP_LSL, OP_LSR, OP_ASR, OP_LDR, OP_BL, OP_IN, OP_GETC, OP_POLLC,
+            ],
         );
-        let other_writes = group(&mut c, &[OP_MOV, OP_LDI, OP_IN, OP_LD]);
-        let writes = c.or(alu_writes, other_writes);
         let not_halted = c.not(halted);
         let active = c.and(running, not_halted);
-        let write_enable = c.and(writes, active);
 
-        // ----- register file read -----
-        let value_d = c.select(&rd, &registers);
-        let value_s = c.select(&rs, &registers);
+        // ----- register file: three read ports -----
+        let all_registers: Vec<Bus> = registers.iter().map(|r| extend(r, w)).collect();
+        let value_n = c.select(&rn, &all_registers);
+        let value_m = c.select(&rm, &all_registers);
+        let value_d = c.select(&rd, &all_registers);
+        let operand2 = c.mux_bus(use_imm, &value_m, &extend(&imm, w));
 
-        // ----- index registers X and Y -----
-        // X + imm is both the memory address and the result of `addx`
-        let (x_plus_imm, _) = c.adder(&x, &imm, GND);
-        let x_data = c.mux_bus(is(OP_LDX), &x_plus_imm, &imm);
-        let x_changes = c.or(is(OP_LDX), is(OP_ADDX));
-        let x_write = c.and(x_changes, active);
-        for i in 0..INDEX_BITS {
-            let d = c.mux(x_write, x[i], x_data[i]);
-            let d = c.and(d, running);
-            c.flip_flop(d, phi1, phi2, x[i]);
-        }
-        let x_diff: Bus = (0..INDEX_BITS).map(|i| c.xor(x[i], imm[i])).collect();
-        let x_differs = c.or_all(&x_diff);
-        let x_equals_imm = c.not(x_differs);
-
-        let all_ones: Bus = vec![VDD; INDEX_BITS];
-        let (y_minus_1, _) = c.adder(&y, &all_ones, GND);
-        let y_not_zero = c.or_all(&y_minus_1);
-        let y_data = c.mux_bus(is(OP_LDY), &y_minus_1, &imm);
-        let y_changes = c.or(is(OP_LDY), is(OP_DJNZ));
-        let y_write = c.and(y_changes, active);
-        for i in 0..INDEX_BITS {
-            let d = c.mux(y_write, y[i], y_data[i]);
-            let d = c.and(d, running);
-            c.flip_flop(d, phi1, phi2, y[i]);
-        }
-
-        // ----- ALU -----
-        let imm_wide: Bus = (0..bits).map(|i| if i < 8 { imm[i] } else { GND }).collect();
-        let operand_raw = c.mux_bus(uses_imm, &value_s, &imm_wide);
-        // subtract by adding the inverted operand plus one
-        let operand: Bus = operand_raw.iter().map(|&b| c.xor(b, sub_like)).collect();
-        let adc_in = c.and(is(OP_ADC), flag_c);
-        let not_c = c.not(flag_c);
-        let sbc_in = c.and(is(OP_SBC), not_c);
-        let plus_one = group(&mut c, &[OP_SUB, OP_CMP, OP_SUBI, OP_CMPI]);
-        let carry_in = c.or_all(&[adc_in, sbc_in, plus_one]);
-        let (sum, carry_out) = c.adder(&value_d, &operand, carry_in);
-        // when subtracting, C means "borrow"
-        let arith_carry = c.xor(carry_out, sub_like);
-
-        let and_v: Bus = (0..bits).map(|i| c.and(value_d[i], value_s[i])).collect();
-        let or_v: Bus = (0..bits).map(|i| c.or(value_d[i], value_s[i])).collect();
-        let xor_v: Bus = (0..bits).map(|i| c.xor(value_d[i], value_s[i])).collect();
-        let not_v: Bus = (0..bits).map(|i| c.not(value_d[i])).collect();
-        let shr_v: Bus = (0..bits)
-            .map(|i| if i + 1 < bits { value_d[i + 1] } else { GND })
+        // ----- the current width: the program's, or 16 for addresses -----
+        let program_mask = extend(&mask, w);
+        let address_mask: Bus = (0..w).map(|i| if i < ADDR_BITS { VDD } else { GND }).collect();
+        let destination_is_address = rd[3];
+        let alu_wide = c.or(destination_is_address, memory_op);
+        let alu_mask = c.mux_bus(alu_wide, &program_mask, &address_mask);
+        // one-hot: which bit is the top bit of the current width
+        let top: Bus = (0..w)
+            .map(|i| {
+                if i + 1 < w {
+                    let above = c.not(alu_mask[i + 1]);
+                    c.and(alu_mask[i], above)
+                } else {
+                    alu_mask[i]
+                }
+            })
             .collect();
-        let alu_out = c.and_or(
-            &[arith, is(OP_AND), is(OP_OR), is(OP_XOR), is(OP_NOT), shr],
-            &[sum, and_v, or_v, xor_v, not_v, shr_v],
+        let a: Bus = (0..w).map(|i| c.and(value_n[i], alu_mask[i])).collect();
+        let b: Bus = (0..w).map(|i| c.and(operand2[i], alu_mask[i])).collect();
+
+        // ----- adder: subtract by adding the inverted value plus one -----
+        let reverse_sub = is(OP_RSB);
+        let normal_sub = group(&mut c, &[OP_SUB, OP_SBC, OP_CMP]);
+        let invert_a: Bus = (0..w).map(|i| c.and(reverse_sub, alu_mask[i])).collect();
+        let invert_b: Bus = (0..w).map(|i| c.and(normal_sub, alu_mask[i])).collect();
+        let add_a: Bus = (0..w).map(|i| c.xor(a[i], invert_a[i])).collect();
+        let add_b: Bus = (0..w).map(|i| c.xor(b[i], invert_b[i])).collect();
+        let carry_ops = group(&mut c, &[OP_ADC, OP_SBC]);
+        let carried = c.and(carry_ops, flag_c);
+        let plus_one = group(&mut c, &[OP_SUB, OP_CMP, OP_RSB]);
+        let carry_in = c.or(carried, plus_one);
+        let (sum, carries) = c.adder_carries(&add_a, &add_b, carry_in);
+        let arith_c = pick(&mut c, &top, &carries);
+        let sign_a = pick(&mut c, &top, &add_a);
+        let sign_b = pick(&mut c, &top, &add_b);
+        let sign_sum = pick(&mut c, &top, &sum);
+        let inputs_differ = c.xor(sign_a, sign_b);
+        let inputs_agree = c.not(inputs_differ);
+        let sum_flipped = c.xor(sign_a, sign_sum);
+        let arith_v = c.and(inputs_agree, sum_flipped);
+
+        // ----- barrel shifter (one bit wider than the buses, to catch the carry) -----
+        let left = is(OP_LSL);
+        // (its inputs stay at zero unless a shift is running, which saves switching)
+        let shift_in: Bus = a.iter().map(|&bit| c.and(bit, shifting)).collect();
+        let shift_by: Bus = operand2[0..ADDR_BITS].iter().map(|&bit| c.and(bit, shifting)).collect();
+        let sign = pick(&mut c, &top, &shift_in);
+        let fill = c.and(is(OP_ASR), sign);
+        // for asr, copy the sign bit into everything above the current width
+        let extended: Bus = (0..w)
+            .map(|i| {
+                let outside = c.not(alu_mask[i]);
+                let ones = c.and(fill, outside);
+                c.or(shift_in[i], ones)
+            })
+            .collect();
+        // right shifts: [guard bit, value]; left shifts: the same shifter, mirrored
+        let right_in: Bus = std::iter::once(GND).chain(extended.iter().copied()).collect();
+        let left_in: Bus = std::iter::once(GND).chain(shift_in.iter().rev().copied()).collect();
+        let mut shifted = c.mux_bus(left, &right_in, &left_in);
+        let stages = (usize::BITS - w.leading_zeros()) as usize;
+        for stage in 0..stages {
+            let by = 1usize << stage;
+            let moved: Bus = (0..=w)
+                .map(|i| if i + by <= w { shifted[i + by] } else { fill })
+                .collect();
+            shifted = c.mux_bus(shift_by[stage], &shifted, &moved);
+        }
+        let too_far = c.or_all(&shift_by[stages..]);
+        let flushed: Bus = vec![fill; w + 1];
+        let shifted = c.mux_bus(too_far, &shifted, &flushed);
+        let mirrored: Bus = shifted.iter().rev().copied().collect(); // bits 0..=w of a << n
+        let right_result: Bus = shifted[1..].to_vec();
+        let shift_out = c.mux_bus(left, &right_result, &mirrored[0..w]);
+        let left_carry = pick(&mut c, &top, &mirrored[1..]);
+        let shift_c = c.mux(left, shifted[0], left_carry);
+        let shift_amount_used = c.or_all(&shift_by);
+
+        // ----- logic unit -----
+        let and_v: Bus = (0..w).map(|i| c.and(a[i], b[i])).collect();
+        let or_v: Bus = (0..w).map(|i| c.or(a[i], b[i])).collect();
+        let xor_v: Bus = (0..w).map(|i| c.xor(a[i], b[i])).collect();
+        let not_b: Bus = (0..w).map(|i| c.not(b[i])).collect();
+        let bic_v: Bus = (0..w).map(|i| c.and(a[i], not_b[i])).collect();
+
+        let alu_raw = c.and_or(
+            &[arith, shifting, and_like, is(OP_ORR), is(OP_EOR), is(OP_BIC), is(OP_MOV), is(OP_MVN)],
+            &[sum.clone(), shift_out, and_v, or_v, xor_v, bic_v, b.clone(), not_b],
         );
+        let alu_out: Bus = (0..w).map(|i| c.and(alu_raw[i], alu_mask[i])).collect();
 
-        // ----- flags: Z from the ALU result (or from `cmpx`);
-        //       C = borrow/carry, shifted-out bit, or 0 (never touched by X/Y ops) -----
-        let any_bit = c.or_all(&alu_out);
-        let alu_zero = c.not(any_bit);
-        let new_z = c.mux(is(OP_CMPX), alu_zero, x_equals_imm);
-        let arith_c = c.and(arith, arith_carry);
-        let shr_c = c.and(shr, value_d[0]);
-        let new_c = c.or(arith_c, shr_c);
-        let z_sources = c.or(alu_any, is(OP_CMPX));
-        let z_enable = c.and(z_sources, active);
-        let c_enable = c.and(alu_any, active);
+        // ----- number input ports -----
+        let port_lines = c.decoder_n(&operand2[0..8], ports.len());
+        let wide_ports: Vec<Bus> = ports.iter().map(|p| extend(p, w)).collect();
+        let port = c.and_or(&port_lines, &wide_ports);
 
-        // ----- input ports: number = imm (or X + imm when imm bit 7 is set) -----
-        let indexed = imm[7];
-        let x_masked: Bus = x.iter().map(|&b| c.and(b, indexed)).collect();
-        let port_offset: Bus = (0..INDEX_BITS).map(|i| if i < 7 { imm[i] } else { GND }).collect();
-        let (port_number, _) = c.adder(&x_masked, &port_offset, GND);
-        let port_lines = c.decoder_n(&port_number, ports.len());
-        let port = c.and_or(&port_lines, &ports);
-
-        // ----- data memory at address X + imm -----
-        let ram_lines = c.decoder_n(&x_plus_imm, ram_words(bits));
-        // Writes happen while phi1 is high: registers only change on phi2,
-        // so address and data are steady. Reset also clears every word.
-        let store = c.and(is(OP_ST), active);
+        // ----- data memory, addressed by the adder (or the loader) -----
+        let used_address: Bus = sum[0..RAM_BITS].iter().map(|&bit| c.and(bit, memory_op)).collect();
+        let address = c.mux_bus(data_select, &used_address, &data_addr);
+        let ram_lines = c.decoder(&address);
+        let store = c.and(is(OP_STR), active);
         let store_pulse = c.and(store, phi1);
-        let reset_pulse = c.and(reset, phi1);
+        let write_pulse = c.or(store_pulse, data_write);
+        // reset clears every word, unless the loader is busy filling memory
+        let not_loading = c.not(data_select);
+        let clearing = c.and(reset, not_loading);
+        let clear_pulse = c.and(clearing, phi1);
         let ram_write: Vec<Node> = ram_lines
             .iter()
             .map(|&line| {
-                let w = c.and(store_pulse, line);
-                c.or(w, reset_pulse)
+                let write = c.and(write_pulse, line);
+                c.or(write, clear_pulse)
             })
             .collect();
-        let ram_data: Bus = value_d.iter().map(|&b| c.and(b, running)).collect();
+        // the data lines reach every word, so only move them during a `str`
+        let stored: Bus = value_d.iter().map(|&bit| c.and(bit, store)).collect();
+        let ram_data = c.mux_bus(data_select, &stored, &data_value);
         let ram_cells = c.memory(&ram_write, &ram_data);
         let mem_value = c.and_or(&ram_lines, &ram_cells);
 
-        // ----- write-back -----
-        let result = c.and_or(
-            &[alu_writes, is(OP_MOV), is(OP_LDI), is(OP_IN), is(OP_LD)],
-            &[alu_out.clone(), value_s.clone(), imm_wide, port, mem_value],
+        // ----- program counter + 1 (also the return address for bl) -----
+        let zeros: Bus = vec![GND; PC_BITS];
+        let (pc_plus_1, _) = c.adder(&pc, &zeros, VDD);
+
+        // ----- write-back, cut to the destination register's width -----
+        let from_alu = group(
+            &mut c,
+            &[
+                OP_MOV, OP_MVN, OP_ADD, OP_ADC, OP_SUB, OP_SBC, OP_RSB, OP_AND, OP_ORR, OP_EOR,
+                OP_BIC, OP_LSL, OP_LSR, OP_ASR,
+            ],
         );
+        let result = c.and_or(
+            &[from_alu, is(OP_LDR), is(OP_BL), is(OP_IN), input_op],
+            &[alu_out.clone(), mem_value, extend(&pc_plus_1, w), port, extend(&in_byte, w)],
+        );
+        let result_mask = c.mux_bus(destination_is_address, &program_mask, &address_mask);
+        let result: Bus = (0..w).map(|i| c.and(result[i], result_mask[i])).collect();
+
+        let write_enable = c.and(writes, active);
         let target = c.decoder(&rd);
         for (r, word) in registers.iter().enumerate() {
             let load = c.and(write_enable, target[r]);
             for (i, &q) in word.iter().enumerate() {
                 let d = c.mux(load, q, result[i]);
-                let d = c.and(d, running);
+                // reset: everything 0, except sp starts just past the end of memory
+                let d = if r == SP as usize && i == RAM_BITS {
+                    c.or(d, reset)
+                } else {
+                    c.and(d, running)
+                };
                 c.flip_flop(d, phi1, phi2, q);
             }
         }
 
-        // ----- flags -----
-        let z_next = c.mux(z_enable, flag_z, new_z);
-        let z_next = c.and(z_next, running);
-        c.flip_flop(z_next, phi1, phi2, flag_z);
-        let c_next = c.mux(c_enable, flag_c, new_c);
-        let c_next = c.and(c_next, running);
-        c.flip_flop(c_next, phi1, phi2, flag_c);
+        // ----- flags N Z C V -----
+        let any_bit = c.or_all(&alu_out);
+        let is_zero = c.not(any_bit);
+        let negative = pick(&mut c, &top, &alu_out);
+        let flag_setters = c.and(set_flags, active);
+        let nz_enable = flag_setters;
+        let shift_carries = c.and(shifting, shift_amount_used);
+        let c_from_alu = c.or(arith, shift_carries);
+        let c_by_alu = c.and(flag_setters, c_from_alu);
+        let c_by_input = c.and(input_op, active);
+        let c_enable = c.or(c_by_alu, c_by_input);
+        let v_enable = c.and(flag_setters, arith);
+        let arith_part = c.and(arith, arith_c);
+        let shift_part = c.and(shifting, shift_c);
+        let input_part = c.and(input_op, in_valid);
+        let new_c = c.or_all(&[arith_part, shift_part, input_part]);
+        for (flag, enable, value) in [
+            (flag_n, nz_enable, negative),
+            (flag_z, nz_enable, is_zero),
+            (flag_c, c_enable, new_c),
+            (flag_v, v_enable, arith_v),
+        ] {
+            let next = c.mux(enable, flag, value);
+            let next = c.and(next, running);
+            c.flip_flop(next, phi1, phi2, flag);
+        }
 
-        // ----- output register; the toggle flips each time `out` runs -----
-        let out_enable = c.and(is(OP_OUT), active);
-        for i in 0..bits {
-            let d = c.mux(out_enable, out_reg[i], value_d[i]);
+        // ----- terminal input requests, seen by the outside world -----
+        let want_getc = c.and(is(OP_GETC), active);
+        let want_pollc = c.and(is(OP_POLLC), active);
+
+        // ----- terminal output: latch the value and flip the toggle -----
+        let out_enable = c.and(output_op, active);
+        for i in 0..w {
+            let d = c.mux(out_enable, out_reg[i], operand2[i]);
             let d = c.and(d, running);
             c.flip_flop(d, phi1, phi2, out_reg[i]);
+        }
+        for (q, code) in [(out_num, OP_PUTN), (out_sleep, OP_SLEEP)] {
+            let d = c.mux(out_enable, q, is(code));
+            let d = c.and(d, running);
+            c.flip_flop(d, phi1, phi2, q);
         }
         let flipped = c.xor(out_toggle, out_enable);
         let flipped = c.and(flipped, running);
@@ -266,22 +394,32 @@ impl Cpu {
         let halt_next = c.and(halting, running);
         c.flip_flop(halt_next, phi1, phi2, halted);
 
-        // ----- next program counter -----
-        let flag_not_z = c.not(flag_z);
-        let jz = c.and(is(OP_JZ), flag_z);
-        let jnz = c.and(is(OP_JNZ), flag_not_z);
-        let jc = c.and(is(OP_JC), flag_c);
-        let jnc = c.and(is(OP_JNC), not_c);
-        let above = c.and(not_c, flag_not_z);
-        let ja = c.and(is(OP_JA), above);
-        let below_or_equal = c.or(flag_c, flag_z);
-        let jbe = c.and(is(OP_JBE), below_or_equal);
-        let djnz = c.and(is(OP_DJNZ), y_not_zero);
-        let take_jump = c.or_all(&[is(OP_JMP), jz, jnz, jc, jnc, ja, jbe, djnz]);
+        // ----- conditions, in the same order as `CONDITIONS` in the assembler -----
+        let not_z = c.not(flag_z);
+        let not_c = c.not(flag_c);
+        let not_n = c.not(flag_n);
+        let not_v = c.not(flag_v);
+        let hi = c.and(flag_c, not_z);
+        let ls = c.not(hi);
+        let lt = c.xor(flag_n, flag_v);
+        let ge = c.not(lt);
+        let gt = c.and(ge, not_z);
+        let le = c.not(gt);
+        let conditions = [
+            flag_z, not_z, flag_c, not_c, flag_n, not_n, flag_v, not_v, hi, ls, ge, lt, gt, le, VDD,
+        ];
+        let condition_lines = c.decoder_n(&rd, conditions.len());
+        let condition = pick(&mut c, &condition_lines, &conditions);
 
-        let zeros: Bus = vec![GND; PC_BITS];
-        let (pc_plus_1, _) = c.adder(&pc, &zeros, VDD);
-        let jumped = c.mux_bus(take_jump, &pc_plus_1, &imm[0..PC_BITS]);
+        // ----- next program counter -----
+        let branch = c.and(is(OP_B), condition);
+        let n_nonzero = c.or_all(&value_n);
+        let n_zero = c.not(n_nonzero);
+        let cbz = c.and(is(OP_CBZ), n_zero);
+        let cbnz = c.and(is(OP_CBNZ), n_nonzero);
+        let take_jump = c.or_all(&[branch, is(OP_BL), is(OP_BX), cbz, cbnz]);
+        let destination = c.mux_bus(is(OP_BX), &imm[0..PC_BITS], &value_m[0..PC_BITS]);
+        let jumped = c.mux_bus(take_jump, &pc_plus_1, &destination);
         let held = c.mux_bus(halting, &jumped, &pc);
         for i in 0..PC_BITS {
             let d = c.and(held[i], running);
@@ -290,7 +428,7 @@ impl Cpu {
 
         c.power_on();
 
-        Cpu {
+        let mut cpu = Cpu {
             circuit: c,
             bits,
             phi1,
@@ -299,18 +437,33 @@ impl Cpu {
             prog_write,
             prog_addr,
             prog_data,
+            data_select,
+            data_write,
+            data_addr,
+            data_value,
+            mask,
             ports,
+            in_byte,
+            in_valid,
+            want_getc,
+            want_pollc,
             pc,
             registers,
-            x,
-            y,
-            flag_z,
-            flag_c,
+            flags,
             halted,
             out_reg,
+            out_num,
+            out_sleep,
             out_toggle,
-            loaded: None,
+            words: Vec::new(),
+            data: Vec::new(),
+        };
+        // fill program memory with `hlt`
+        cpu.words = vec![u32::MAX; PROGRAM_WORDS];
+        for address in 0..PROGRAM_WORDS {
+            cpu.write_word(address, HLT_WORD);
         }
+        cpu
     }
 
     fn clock(&mut self) {
@@ -322,7 +475,7 @@ impl Cpu {
 
     fn drive(circuit: &mut Circuit, pins: &[Node], value: u128) {
         for (i, &pin) in pins.iter().enumerate() {
-            circuit.set(pin, value >> i & 1 == 1);
+            circuit.set(pin, i < 128 && value >> i & 1 == 1);
         }
     }
 
@@ -340,52 +493,46 @@ impl Cpu {
         self.read_bus(&self.pc) as u16
     }
 
-    pub fn index_x(&self) -> u16 {
-        self.read_bus(&self.x) as u16
-    }
-
-    pub fn index_y(&self) -> u16 {
-        self.read_bus(&self.y) as u16
-    }
-
     pub fn registers(&self) -> [u128; REGISTERS] {
         std::array::from_fn(|r| self.read_bus(&self.registers[r]))
     }
 
-    pub fn zero(&self) -> bool {
-        self.circuit.read(self.flag_z)
+    /// The flags N, Z, C, V.
+    pub fn flags(&self) -> [bool; 4] {
+        self.flags.map(|f| self.circuit.read(f))
     }
 
-    pub fn carry(&self) -> bool {
-        self.circuit.read(self.flag_c)
-    }
-
-    /// Write a program into program memory through the loader pins.
-    /// Unused words are filled with `hlt`.
-    pub fn load(&mut self, words: &[u16]) {
-        assert!(words.len() <= PROGRAM_WORDS, "program too long");
-        let mut padded = words.to_vec();
-        padded.resize(PROGRAM_WORDS, HLT_WORD);
-        if self.loaded.as_ref() == Some(&padded) {
-            return; // memory already holds exactly this program
+    fn write_word(&mut self, address: usize, word: u32) {
+        if self.words[address] == word {
+            return;
         }
-        self.loaded = Some(padded);
+        self.words[address] = word;
+        Self::drive(&mut self.circuit, &self.prog_addr, address as u128);
+        Self::drive(&mut self.circuit, &self.prog_data, word as u128);
+        self.circuit.set(self.prog_write, true);
+        self.circuit.set(self.prog_write, false);
+    }
+
+    /// Put a program into the machine: its width, code and initial data.
+    pub fn load(&mut self, program: &Program) {
+        assert!(program.bits <= self.bits, "program is too wide for this CPU");
+        assert!(program.words.len() <= PROGRAM_WORDS, "program too long");
+        Self::drive(&mut self.circuit, &self.mask, max_value(program.bits));
         for address in 0..PROGRAM_WORDS {
-            let word = words.get(address).copied().unwrap_or(HLT_WORD);
-            Self::drive(&mut self.circuit, &self.prog_addr, address as u128);
-            Self::drive(&mut self.circuit, &self.prog_data, word as u128);
-            self.circuit.set(self.prog_write, true);
-            self.circuit.set(self.prog_write, false);
+            let word = program.words.get(address).copied().unwrap_or(HLT_WORD);
+            self.write_word(address, word);
         }
+        self.data = program.data.clone();
     }
 
-    /// Set the input ports (missing ones read 0), reset the CPU and clock it
-    /// until it halts (or `max_cycles` pass). `before_cycle` is called before
-    /// each instruction.
+    /// Reset the CPU, fill data memory, set the input ports (missing ones read
+    /// 0) and clock until it halts, `limit` cycles pass or the user interrupts.
+    /// `before_cycle` is called before each instruction.
     pub fn run(
         &mut self,
         inputs: &[u128],
-        max_cycles: u32,
+        limit: Option<u64>,
+        io: &mut dyn Io,
         mut before_cycle: impl FnMut(&Cpu),
     ) -> Run {
         for (port, pins) in self.ports.iter().enumerate() {
@@ -394,32 +541,60 @@ impl Cpu {
         }
 
         self.circuit.set(self.reset, true);
-        self.clock();
+        self.clock(); // clears registers and memory
+        self.circuit.set(self.data_select, true);
+        for (address, &value) in self.data.iter().enumerate() {
+            if value != 0 {
+                Self::drive(&mut self.circuit, &self.data_addr, address as u128);
+                Self::drive(&mut self.circuit, &self.data_value, value);
+                self.circuit.set(self.data_write, true);
+                self.circuit.set(self.data_write, false);
+            }
+        }
+        self.circuit.set(self.data_select, false);
+        // keep memory from being cleared again while reset is released
         self.circuit.set(self.reset, false);
 
         let events_before = self.circuit.switch_events;
-        let mut outputs = Vec::new();
         let mut last_toggle = self.circuit.read(self.out_toggle);
-        let mut cycles = 0;
-        while !self.circuit.read(self.halted) && cycles < max_cycles {
+        let mut cycles = 0u64;
+        while !self.circuit.read(self.halted)
+            && limit.map_or(true, |l| cycles < l)
+            && !io.interrupted()
+        {
             before_cycle(self);
+            let wait = self.circuit.read(self.want_getc);
+            if wait || self.circuit.read(self.want_pollc) {
+                let byte = io.getc(wait);
+                Self::drive(&mut self.circuit, &self.in_byte, byte.unwrap_or(0) as u128);
+                self.circuit.set(self.in_valid, byte.is_some());
+            }
             self.clock();
             cycles += 1;
             let toggle = self.circuit.read(self.out_toggle);
             if toggle != last_toggle {
                 last_toggle = toggle;
-                outputs.push(self.read_bus(&self.out_reg));
+                let value = self.read_bus(&self.out_reg);
+                if self.circuit.read(self.out_num) {
+                    io.putn(value);
+                } else if self.circuit.read(self.out_sleep) {
+                    io.sleep(value as u16);
+                } else {
+                    io.putc(value as u8);
+                }
             }
         }
 
+        let [negative, zero, carry, overflow] = self.flags();
         Run {
-            outputs,
             halted: self.circuit.read(self.halted),
             cycles,
             switch_events: self.circuit.switch_events - events_before,
             registers: self.registers(),
-            zero: self.zero(),
-            carry: self.carry(),
+            negative,
+            zero,
+            carry,
+            overflow,
         }
     }
 }
