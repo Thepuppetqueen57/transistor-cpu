@@ -7,8 +7,11 @@
 ;     cargo run --release -- programs/tdos.asm
 ;
 ; Commands: HELP DIR TYPE COPY DEL REN ECHO CLS VER MEM CALC COLOR
-;           FORMAT ASM REM EXIT, and batch files (NAME or NAME.BAT).
+;           FORMAT ASM IMPORT EXPORT REM EXIT, and batch files (NAME or
+;           NAME.BAT).
 ;           ASM file assembles and runs an assembly program from the disk.
+;           IMPORT name host-file copies a file from the host computer onto
+;           the disk; EXPORT name host-file copies a disk file out to it.
 ;           AUTOEXEC.BAT runs at boot.
 ;
 ; DISK LAYOUT (byte addresses; the disk keeps its contents between runs)
@@ -33,6 +36,10 @@
 .equ LINEMAX, 127
 .equ CTRL_Z, 26
 .equ ESC, 27
+.equ HOST_SIZE, 0               ; host operations (see `host` in the README)
+.equ HOST_IMPORT, 1
+.equ HOST_EXPORT, 2
+.equ IBUF_MAX, 128        ; most numbers ASM passes to a program
 
 boot:
     mov  a0, #stacktop          ; remember where RAM ends
@@ -247,7 +254,8 @@ fail:                           ; print a message and go back to the prompt
 ; ---------------------------------------------------------------- simple commands
 cmd_help:
     mov  a0, #s_help
-    b    fail
+    bl   puts_text
+    b    main
 cmd_ver:
     mov  a0, #s_ver
     b    fail
@@ -472,6 +480,65 @@ copy_commit:                    ; make the directory entry for name2
     mov  a0, #s_copied
     b    fail
 
+; ---------------------------------------------------------------- IMPORT, EXPORT
+; IMPORT name host-file: copy a file from the host computer onto the disk.
+; EXPORT name host-file: copy a disk file out to the host computer.
+; The host file name is the rest of the line. The copying is done by the
+; `host` instruction, which reads the name from `line`.
+cmd_import:
+    bl   second_name            ; name2: the name the file gets on the disk
+    bl   skip_spaces
+    cbz  a2, syntax             ; no host file name
+    mov  a0, #hblock
+    mov  r0, #HOST_SIZE
+    str  r0, [a0]
+    str  a5, [a0, #3]
+    host r0, a0                 ; how big is the host file?
+    cbnz r0, main
+    mov  a0, #hblock
+    ldr  a4, [a0, #2]           ; a4 = its size in bytes
+    mov  a0, #name2
+    bl   find                   ; a file of that name is replaced
+    cbz  a1, imp_room
+    bl   delete
+imp_room:
+    bl   free_entry             ; fail early if the directory is full
+    mov  a1, #D_FREE
+    dldr a1, [a1]               ; the file goes at the end of the file area
+    add  a2, a4, #3
+    bic  a2, a2, #3
+    add  a2, a1, a2
+    dsize r0
+    cmp  a2, r0
+    bhi  disk_full
+    mov  a0, #hblock
+    mov  r0, #HOST_IMPORT
+    str  r0, [a0]
+    str  a1, [a0, #1]
+    str  a4, [a0, #2]
+    host r0, a0                 ; copy the host file onto the disk
+    cbnz r0, main
+    mov  a0, #wlen
+    str  a4, [a0]
+    b    copy_commit            ; make the directory entry, as COPY does
+
+cmd_export:
+    bl   existing               ; a1 = the disk file
+    bl   skip_spaces
+    cbz  a2, syntax             ; no host file name
+    mov  a0, #hblock
+    mov  r0, #HOST_EXPORT
+    str  r0, [a0]
+    dldr a2, [a1, #E_START]
+    str  a2, [a0, #1]
+    dldr a2, [a1, #E_LEN]
+    str  a2, [a0, #2]
+    str  a5, [a0, #3]
+    host r0, a0                 ; copy the file out to the host
+    cbnz r0, main
+    mov  a0, #s_copied
+    b    fail
+
 ; ---------------------------------------------------------------- FORMAT
 cmd_format:
     mov  a0, #s_sure
@@ -563,7 +630,28 @@ asm_add_ext:
     bl   pack
     mov  a2, #'M'
     bl   pack
-asm_find:
+asm_find:                       ; numbers after the name are the program's inputs
+    mov  a0, #ibuf
+    mov  r0, #0
+    str  r0, [a0]               ; count
+asm_args:
+    bl   skip_spaces
+    cbz  a2, asm_args_done
+    bl   number                 ; r0 = the next number
+    mov  a0, #ibuf
+    ldr  a2, [a0]
+    cmp  a2, #IBUF_MAX
+    bhs  overflow
+    add  a3, a0, a2
+    add  a3, a3, #1
+    str  r0, [a3]
+    add  a2, a2, #1
+    str  a2, [a0]
+    b    asm_args
+asm_args_done:
+    mov  a0, #ibuf
+    inputs a0                   ; they become the `in` ports of the program
+    mov  a0, #name1
     bl   find
     cbz  a1, no_file
     dldr a2, [a1, #E_START]
@@ -937,6 +1025,16 @@ puts_byte:
 puts_done:
     ret
 
+; print the text at [a0], one character per word, up to a 0
+puts_text:
+    ldr  a1, [a0]
+    cbz  a1, puts_text_done
+    putc a1
+    add  a0, a0, #1
+    b    puts_text
+puts_text_done:
+    ret
+
 ; print "<n> bytes free"
 print_free:
     push {lr}
@@ -986,13 +1084,8 @@ s_prompt:   ; "A:\\>"
     .word 0x3E5C3A41, 0x00000000
 s_ver:      ; "TransistorDOS 2.0\n"
     .word 0x6E617254, 0x74736973, 0x4F44726F, 0x2E322053, 0x00000A30
-s_help:     ; "DIR  TYPE f  DEL f  REN a b  COPY a b\nCOPY CON f (end: Ctrl-Z)  ASM f\nECHO  CLS  VER  MEM  COLOR 0-7  FORMAT\nCALC 6*7  REM  EXIT  batchfile\n"
-    .word 0x20524944, 0x50595420, 0x20662045, 0x4C454420, 0x20206620, 0x204E4552
-    .word 0x20622061, 0x504F4320, 0x20612059, 0x4F430A62, 0x43205950, 0x66204E4F
-    .word 0x6E652820, 0x43203A64, 0x2D6C7274, 0x2020295A, 0x204D5341, 0x43450A66
-    .word 0x20204F48, 0x20534C43, 0x52455620, 0x454D2020, 0x4320204D, 0x524F4C4F
-    .word 0x372D3020, 0x4F462020, 0x54414D52, 0x4C41430A, 0x2A362043, 0x52202037
-    .word 0x20204D45, 0x54495845, 0x61622020, 0x66686374, 0x0A656C69, 0x00000000
+s_help:     ; the help text (one character per word)
+    .asciz "DIR  TYPE f  DEL f  REN a b  COPY a b\nCOPY CON f (end: Ctrl-Z)  ASM f\nIMPORT name hostfile  EXPORT name hostfile\nECHO  CLS  VER  MEM  COLOR 0-7  FORMAT\nCALC 6*7  REM  EXIT  batchfile\n"
 s_cls:      ; "\x1b[2J\x1b[H"
     .word 0x4A325B1B, 0x00485B1B
 s_bad:      ; "Bad command or file name\n"
@@ -1046,6 +1139,8 @@ commands:
     .word 0x4F4C4F43, 0x00000052, cmd_color    ; COLOR
     .word 0x4D524F46, 0x00005441, cmd_format   ; FORMAT
     .word 0x004D5341, 0x00000000, cmd_asm      ; ASM
+    .word 0x4F504D49, 0x00005452, cmd_import   ; IMPORT
+    .word 0x4F505845, 0x00005452, cmd_export   ; EXPORT
     .word 0x004D4552, 0x00000000, main         ; REM
     .word 0x54495845, 0x00000000, cmd_exit     ; EXIT
     .word 0
@@ -1059,6 +1154,8 @@ stacktop: .word 0
 dirend: .word 0                 ; disk address just past the directory
 wlen:   .word 0                 ; bytes written to the new file
 batch:  .word 0, 0              ; running batch file: entry, position
+hblock: .space 4               ; control block for the `host` instruction
+ibuf:   .space IBUF_MAX+1       ; ASM numbers: a count, then the numbers
 name1:  .space 3
 name2:  .space 3
 line:   .space LINEMAX+1

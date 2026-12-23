@@ -182,7 +182,11 @@ pub fn host_ram() -> Option<u64> {
 }
 
 /// The largest RAM that may be installed: three quarters of the host's.
+/// Asked once: `ASM` checks it for every program it runs.
 pub fn max_ram() -> u64 {
-    // if the host will not say, assume a modest 4 GB machine
-    (host_ram().unwrap_or(4 << 30) / 4 * 3).max(MIN_RAM)
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        // if the host will not say, assume a modest 4 GB machine
+        (host_ram().unwrap_or(4 << 30) / 4 * 3).max(MIN_RAM)
+    })
 }

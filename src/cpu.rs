@@ -13,8 +13,9 @@
 //! write-back at exactly that width, however wide the CPU really is.
 
 use crate::asm::*;
-use crate::devices::{size_text, Disk, Ram, MIN_RAM};
+use crate::devices::{max_ram, size_text, Disk, Ram, MIN_RAM};
 use crate::gates::Bus;
+use crate::host;
 use crate::sim::{Circuit, Node, GND, VDD};
 
 pub const MAX_BITS: usize = 128;
@@ -22,7 +23,7 @@ pub const REGISTERS: usize = 16;
 /// How deeply programs may `exec` one another.
 const MAX_DEPTH: usize = 8;
 /// Largest source file `exec` will assemble.
-const MAX_SOURCE: u64 = 1 << 20;
+const MAX_SOURCE: u64 = 64 << 20;
 
 /// Bytes of RAM one data word takes on a CPU of this width.
 pub fn word_bytes(bits: usize) -> usize {
@@ -79,7 +80,7 @@ pub struct Cpu {
     bus_out: Bus,
     value_n: Bus,
     operand2: Bus,
-    want: [Node; 9],
+    want: [Node; 11],
     /// Which bits the loaded program uses: the low `.bits` pins are high.
     mask: Bus,
     ports: Vec<Bus>,
@@ -101,6 +102,8 @@ pub struct Cpu {
     words: Vec<u32>,
     data: Vec<u128>,
     raw: bool,
+    /// The numbers for the `in` ports of the next `exec`, set by `inputs`.
+    pending_inputs: Vec<u128>,
     pub ram: Ram,
     pub disk: Option<Disk>,
 }
@@ -125,6 +128,25 @@ fn pick(c: &mut Circuit, one_hot: &[Node], bus: &[Node]) -> Node {
 
 fn extend(bus: &[Node], width: usize) -> Bus {
     (0..width).map(|i| bus.get(i).copied().unwrap_or(GND)).collect()
+}
+
+/// Can a chip of `bits` bits take these numbers on its `in` ports?
+fn check_inputs(inputs: &[u128], bits: usize) -> Result<(), String> {
+    let ports = port_count(bits);
+    if inputs.len() > ports {
+        return Err(format!("this CPU has {ports} input ports, but {} numbers were given", inputs.len()));
+    }
+    let max = max_value(bits);
+    match inputs.iter().find(|&&n| n > max) {
+        Some(n) => Err(format!("{n} is not a whole number from 0 to {max} ({bits}-bit)")),
+        None => Ok(()),
+    }
+}
+
+/// Print an error from the OS side of an instruction, on a line of its own.
+fn report(io: &mut dyn Io, message: &str) {
+    io.fresh_line();
+    message.bytes().chain([b'\n']).for_each(|b| io.putc(b));
 }
 
 impl Cpu {
@@ -185,7 +207,7 @@ impl Cpu {
         };
         let memory_op = group(&mut c, &[OP_LDR, OP_STR, OP_DLDR, OP_DSTR, OP_DLDRB, OP_DSTRB]);
         let store_op = group(&mut c, &[OP_STR, OP_DSTR, OP_DSTRB]);
-        let from_bus = group(&mut c, &[OP_LDR, OP_DLDR, OP_DLDRB, OP_DSIZE, OP_MSIZE, OP_EXEC]);
+        let from_bus = group(&mut c, &[OP_LDR, OP_DLDR, OP_DLDRB, OP_DSIZE, OP_MSIZE, OP_EXEC, OP_HOST]);
         let adding_data = group(&mut c, &[OP_ADD, OP_ADC, OP_CMN]);
         let adding = c.or(adding_data, memory_op);
         let subtracting = group(&mut c, &[OP_SUB, OP_SBC, OP_RSB, OP_CMP]);
@@ -199,7 +221,7 @@ impl Cpu {
             &[
                 OP_MOV, OP_MVN, OP_ADD, OP_ADC, OP_SUB, OP_SBC, OP_RSB, OP_AND, OP_ORR, OP_EOR,
                 OP_BIC, OP_LSL, OP_LSR, OP_ASR, OP_LDR, OP_BL, OP_IN, OP_GETC, OP_POLLC, OP_DLDR,
-                OP_DLDRB, OP_DSIZE, OP_MSIZE, OP_EXEC,
+                OP_DLDRB, OP_DSIZE, OP_MSIZE, OP_EXEC, OP_HOST,
             ],
         );
         let not_halted = c.not(halted);
@@ -312,7 +334,7 @@ impl Cpu {
         let bus_addr: Bus = sum[0..ADDR_BITS].iter().map(|&bit| c.and(bit, memory_op)).collect();
         // the data lines leave the chip, so only move them during a store
         let bus_out: Bus = value_d.iter().map(|&bit| c.and(bit, store_op)).collect();
-        let want = [OP_LDR, OP_STR, OP_DLDR, OP_DSTR, OP_DLDRB, OP_DSTRB, OP_DSIZE, OP_MSIZE, OP_EXEC]
+        let want = [OP_LDR, OP_STR, OP_DLDR, OP_DSTR, OP_DLDRB, OP_DSTRB, OP_DSIZE, OP_MSIZE, OP_EXEC, OP_HOST, OP_INPUTS]
             .map(|code| c.and(is(code), active));
 
         // ----- program counter + 1 (also the return address for bl) -----
@@ -469,6 +491,7 @@ impl Cpu {
             words: Vec::new(),
             data: Vec::new(),
             raw: false,
+            pending_inputs: Vec::new(),
             ram: Ram::new(MIN_RAM, word_bytes(bits)),
             disk: None,
         };
@@ -679,10 +702,19 @@ impl Cpu {
             }
             6 => Some(self.disk.as_ref().map_or(0, |d| d.size()) as u128),
             7 => Some(self.ram.bytes() as u128),
-            _ => {
+            8 => {
                 let start = self.read_bus(&self.value_n) as u64;
                 let length = self.read_bus(&self.operand2) as u64;
                 Some(self.exec(start, length, limit, io, depth))
+            }
+            9 => {
+                let block = self.read_bus(&self.value_n) as u64;
+                Some(self.copy_host(block, io))
+            }
+            _ => {
+                let block = self.read_bus(&self.value_n) as u64;
+                self.pending_inputs = self.read_inputs(block);
+                None
             }
         };
         if let Some(answer) = answer {
@@ -690,30 +722,79 @@ impl Cpu {
         }
     }
 
-    /// The `exec` instruction: assemble the source text stored on disk, run it
-    /// on this chip, then put the chip back as it was. Returns 0 if it ran,
-    /// 1 if it could not be started and 2 if the user stopped it.
+    /// The `exec` instruction: assemble the source text stored on disk, run it,
+    /// then put the chip back as it was. Returns 0 if it ran, 1 if it could not
+    /// be started and 2 if the user stopped it.
     fn exec(&mut self, start: u64, length: u64, limit: Option<u64>, io: &mut dyn Io, depth: usize) -> u128 {
+        // the numbers for the program's `in` ports; taken, so they serve one exec only
+        let inputs = std::mem::take(&mut self.pending_inputs);
         let program = match self.assemble_from_disk(start, length, depth) {
             Ok(program) => program,
             Err(message) => {
-                io.fresh_line();
-                message.bytes().chain([b'\n']).for_each(|b| io.putc(b));
+                report(io, &message);
                 return 1;
             }
         };
+        // the program runs on this chip if it is wide enough, else on one of its own width
+        let chip_bits = if program.bits <= self.bits { self.bits } else { program.bits };
+        if let Err(message) = check_inputs(&inputs, chip_bits) {
+            report(io, &message);
+            return 1;
+        }
+        // a program wider than this chip runs on a chip of its own width, which
+        // borrows the disk for the length of the run
+        let outcome = if program.bits <= self.bits {
+            self.run_program(&program, &inputs, limit, io, depth)
+        } else {
+            let mut chip = Cpu::new(program.bits);
+            chip.disk = self.disk.take();
+            let outcome = chip.run_program(&program, &inputs, limit, io, depth);
+            self.disk = chip.disk.take();
+            outcome
+        };
+        match outcome {
+            Ok(true) => 2,
+            Ok(false) => 0,
+            Err(message) => {
+                report(io, &message);
+                1
+            }
+        }
+    }
+
+    /// Run `program` on this chip, with the RAM it asks for. The chip and its
+    /// RAM are put back afterwards. Returns whether the user stopped the run.
+    fn run_program(
+        &mut self,
+        program: &Program,
+        inputs: &[u128],
+        limit: Option<u64>,
+        io: &mut dyn Io,
+        depth: usize,
+    ) -> Result<bool, String> {
+        let ram_bytes = program.ram.max(MIN_RAM);
+        if ram_bytes > max_ram() {
+            return Err(format!("this program needs more than {} of RAM", size_text(max_ram())));
+        }
+        let fresh = Ram::new(ram_bytes, word_bytes(self.bits));
+        if program.data.len() as u64 > fresh.words() {
+            return Err(format!(
+                "data memory: the program's data needs {} words but RAM holds {}",
+                program.data.len(),
+                fresh.words()
+            ));
+        }
 
         // set the caller aside: the whole chip, and its RAM
         let chip = self.circuit.snapshot();
         let words = self.words.clone();
         let data = std::mem::take(&mut self.data);
         let raw = self.raw;
-        let fresh = Ram::new(self.ram.bytes(), word_bytes(self.bits));
         let ram = std::mem::replace(&mut self.ram, fresh);
 
-        self.load(&program);
+        self.load(program);
         io.set_raw(program.raw);
-        self.execute(&[], limit, io, &mut |_| {}, depth + 1);
+        self.execute(inputs, limit, io, &mut |_| {}, depth + 1);
         let stopped = io.interrupted();
         io.clear_interrupt();
         io.set_raw(raw);
@@ -724,7 +805,26 @@ impl Cpu {
         self.data = data;
         self.raw = raw;
         self.ram = ram;
-        if stopped { 2 } else { 0 }
+        Ok(stopped)
+    }
+
+    /// The numbers the `inputs` instruction left in RAM at `block`: a count,
+    /// then the numbers, one per word.
+    fn read_inputs(&self, block: u64) -> Vec<u128> {
+        let count = self.ram.read(block).min(1 << 16) as u64;
+        (0..count).map(|i| self.ram.read(block + 1 + i)).collect()
+    }
+
+    /// The `host` instruction: copy between the disk and a file on the host.
+    /// Returns 0 if it worked, otherwise 1 (and the reason is printed).
+    fn copy_host(&mut self, block: u64, io: &mut dyn Io) -> u128 {
+        match host::run(&mut self.ram, self.disk.as_mut(), block) {
+            Ok(()) => 0,
+            Err(message) => {
+                report(io, &message);
+                1
+            }
+        }
     }
 
     fn assemble_from_disk(&mut self, start: u64, length: u64, depth: usize) -> Result<Program, String> {
@@ -737,8 +837,9 @@ impl Cpu {
         let disk = self.disk.as_mut().ok_or("there is no disk")?;
         let mut source = vec![0; length as usize];
         disk.read(start, &mut source);
-        let program = assemble(&String::from_utf8_lossy(&source), self.bits)?;
-        self.check(&program)?;
-        Ok(program)
+        let text = String::from_utf8_lossy(&source);
+        // the program's own `.bits` says which chip it needs
+        let width = required_bits(&text).unwrap_or(self.bits);
+        assemble(&text, width)
     }
 }

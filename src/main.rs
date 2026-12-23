@@ -4,6 +4,7 @@ mod console;
 mod cpu;
 mod devices;
 mod gates;
+mod host;
 mod sim;
 
 use asm::{assemble, register_name, required_bits, Program};

@@ -235,6 +235,7 @@ fn assembler_errors() {
     assert!(bad("b nowhere").contains("nowhere"));
     assert!(bad("x:\nx:\nhlt").contains("twice"));
     assert!(bad("getc r1").contains("8 bits"));
+    assert!(bad("host r1").contains("needs 2"));
     assert!(bad("hlt\nbad op").starts_with("line 3"));
     assert!(bad(&"nop\n".repeat(PROGRAM_WORDS + 1)).contains("instructions"));
     assert!(bad(".data\n.space 9999999").contains("data memory"));
@@ -321,4 +322,115 @@ fn operating_system() {
     let mut io = Test { input: "asm x.asm\n".bytes().collect(), ..Test::default() };
     assert!(cpu.run(&[], Some(1_000_000), &mut io, |_| {}).halted);
     assert!(String::from_utf8_lossy(&io.text).contains("asm x.asm\nQ"));
+}
+/// Put a host file name in RAM at `at`, one character per word, and point
+/// control-block word 3 (at `block`) at it.
+fn put_host_name(ram: &mut crate::devices::Ram, block: u64, at: u64, name: &str) {
+    for (i, b) in name.bytes().enumerate() {
+        ram.write(at + i as u64, b as u128);
+    }
+    ram.write(at + name.len() as u64, 0);
+    ram.write(block + 3, at as u128);
+}
+
+#[test]
+fn host_files_copy_to_and_from_the_disk() {
+    use crate::devices::Ram;
+    use crate::host::{self, EXPORT, IMPORT, SIZE};
+    let dir = std::env::temp_dir().join(format!("transistor-cpu-host-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (source, copy) = (dir.join("source file.txt"), dir.join("copy.txt"));
+    std::fs::write(&source, b"from the host\n").unwrap();
+    let source_name = source.to_str().unwrap().to_string();
+    let copy_name = copy.to_str().unwrap().to_string();
+
+    let mut ram = Ram::new(8192, 5);
+    let mut disk = Disk::in_memory(4096);
+    let block = 0u64;
+    let set = |ram: &mut Ram, operation: u128, at: u128, length: u128| {
+        ram.write(block, operation);
+        ram.write(block + 1, at);
+        ram.write(block + 2, length);
+    };
+
+    put_host_name(&mut ram, block, 100, &source_name);
+    set(&mut ram, SIZE, 0, 0);
+    host::run(&mut ram, Some(&mut disk), block).unwrap();
+    let size = ram.read(block + 2) as u64;
+    assert_eq!(size, 14);
+
+    set(&mut ram, IMPORT, 512, size as u128);
+    host::run(&mut ram, Some(&mut disk), block).unwrap();
+    let mut back = [0u8; 14];
+    disk.read(512, &mut back);
+    assert_eq!(&back, b"from the host\n");
+
+    put_host_name(&mut ram, block, 100, &copy_name);
+    set(&mut ram, EXPORT, 512, size as u128);
+    host::run(&mut ram, Some(&mut disk), block).unwrap();
+    assert_eq!(std::fs::read(&copy).unwrap(), b"from the host\n");
+
+    // a missing file and a folder are reported, not copied
+    put_host_name(&mut ram, block, 100, dir.join("missing").to_str().unwrap());
+    set(&mut ram, SIZE, 0, 0);
+    assert!(host::run(&mut ram, Some(&mut disk), block).unwrap_err().contains("missing"));
+    put_host_name(&mut ram, block, 100, dir.to_str().unwrap());
+    assert!(host::run(&mut ram, Some(&mut disk), block).unwrap_err().contains("not a file"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn operating_system_copies_files_with_the_host() {
+    let dir = std::env::temp_dir().join(format!("transistor-cpu-os-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (source, copy) = (dir.join("note in.txt"), dir.join("exported.txt"));
+    std::fs::write(&source, b"typed by the host\n").unwrap();
+    let typed = format!(
+        "import note \"{}\"\ntype note\nexport note {}\nexit\n",
+        source.display(),
+        copy.display()
+    );
+    let mut cpu = Cpu::new(32);
+    cpu.disk = Some(Disk::in_memory(8192));
+    let program = assemble(include_str!("../programs/tdos.asm"), 32).unwrap();
+    cpu.load(&program);
+    let mut io = Test { input: typed.bytes().collect(), ..Test::default() };
+    assert!(cpu.run(&[], Some(5_000_000), &mut io, |_| {}).halted);
+    let text = String::from_utf8_lossy(&io.text).into_owned();
+    assert!(text.contains("typed by the host\n"), "{text}");
+    assert_eq!(std::fs::read(&copy).unwrap(), b"typed by the host\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn operating_system_runs_programs_of_any_width_and_ram() {
+    // a 64-bit program with 16K of RAM, run by a 32-bit operating system
+    // that was started with 8K: the program gets the RAM it asks for
+    let mut cpu = Cpu::new(32);
+    cpu.disk = Some(Disk::in_memory(8192));
+    let typed = "copy con w.asm\n.bits 64\n.ram 16K\nmsize a0\nputn a0\nhlt\n.\nasm w\n";
+    let program = assemble(include_str!("../programs/tdos.asm"), 32).unwrap();
+    cpu.load(&program);
+    let mut io = Test { input: typed.bytes().collect(), ..Test::default() };
+    assert!(cpu.run(&[], Some(5_000_000), &mut io, |_| {}).halted);
+    let text = String::from_utf8_lossy(&io.text).into_owned();
+    assert!(text.contains("asm w\n"), "{text}");
+    assert_eq!(io.numbers, [16384]);
+}
+
+#[test]
+fn operating_system_passes_numbers_to_in_ports() {
+    // `ASM name 5 200` gives the program the same numbers as `--in 5,200`
+    let mut cpu = Cpu::new(32);
+    cpu.disk = Some(Disk::in_memory(8192));
+    // the program runs on the 32-bit root, so 300 is a whole number for the chip
+    let typed = "copy con i.asm\n.bits 8\nin r0, #0\nputn r0\nin r1, #1\nputn r1\nhlt\n.\nasm i 5 200\nasm i 300\nasm i 1 2 3 4 5 6 7 8 9 10 11\n";
+    let program = assemble(include_str!("../programs/tdos.asm"), 32).unwrap();
+    cpu.load(&program);
+    let mut io = Test { input: typed.bytes().collect(), ..Test::default() };
+    assert!(cpu.run(&[], Some(5_000_000), &mut io, |_| {}).halted);
+    // 300 is cut to 8 bits, as any value in an 8-bit register is
+    assert_eq!(io.numbers, [5, 200, 44, 0]);
+    let text = String::from_utf8_lossy(&io.text).into_owned();
+    assert!(text.contains("this CPU has 10 input ports, but 11 numbers were given"), "{text}");
 }

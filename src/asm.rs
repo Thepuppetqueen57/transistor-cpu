@@ -47,7 +47,9 @@ pub const OP_DSTRB: u32 = 34;
 pub const OP_DSIZE: u32 = 35;
 pub const OP_MSIZE: u32 = 36;
 pub const OP_EXEC: u32 = 37;
-pub const OP_COUNT: usize = 38;
+pub const OP_HOST: u32 = 38;
+pub const OP_INPUTS: u32 = 39;
+pub const OP_COUNT: usize = 40;
 
 pub const PC_BITS: usize = 11;
 pub const PROGRAM_WORDS: usize = 1 << PC_BITS;
@@ -532,6 +534,17 @@ fn encode(item: &Item, names: &Names, bits: usize) -> Result<u32, String> {
             f.rd = need_register(ops[0])?;
             f.rn = need_register(ops[1])?;
             second(&mut f, ops[2], 16, names)?;
+        }
+        "inputs" => {
+            count(1)?;
+            f.op = OP_INPUTS;
+            f.rn = need_register(ops[0])?;
+        }
+        "host" => {
+            count(2)?;
+            f.op = OP_HOST;
+            f.rd = need_register(ops[0])?;
+            f.rn = need_register(ops[1])?;
         }
         "hlt" => count(0)?,
         "bl" => {
