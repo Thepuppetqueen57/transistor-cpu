@@ -1,4 +1,5 @@
 .bits 8
+.ram 8K
 ; A filter: reads text, writes it with every letter rotated 13 places.
 ;   echo "Hello" | cargo run --release -- programs/rot13.asm
 next:

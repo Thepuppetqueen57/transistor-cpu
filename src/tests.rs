@@ -1,6 +1,7 @@
 use super::*;
-use crate::asm::{max_value, PROGRAM_WORDS, RAM_WORDS};
+use crate::asm::{max_value, PROGRAM_WORDS};
 use crate::cpu::Io;
+use crate::devices::Disk;
 use std::collections::VecDeque;
 
 #[derive(Default)]
@@ -209,10 +210,11 @@ fn stack_calls_data_and_big_constants() {
         .data
     values: .word 1, 340282366920938463463374607431768211455";
     let mut cpu = Cpu::new(128);
+    let top = cpu.ram.words() as u128;
     // push stores r5 lowest, so this leaves r6 = 7 and r5 = 9
     assert_eq!(
         numbers(&mut cpu, src, &[]),
-        [0x123456789abcdef00000000000000001, u128::MAX - 1, u128::MAX, u128::MAX, 9, 7, RAM_WORDS as u128]
+        [0x123456789abcdef00000000000000001, u128::MAX - 1, u128::MAX, u128::MAX, 9, 7, top]
     );
 }
 
@@ -235,6 +237,88 @@ fn assembler_errors() {
     assert!(bad("getc r1").contains("8 bits"));
     assert!(bad("hlt\nbad op").starts_with("line 3"));
     assert!(bad(&"nop\n".repeat(PROGRAM_WORDS + 1)).contains("instructions"));
-    assert!(bad(".data\n.space 9999").contains("data memory"));
+    assert!(bad(".data\n.space 9999999").contains("data memory"));
+    let big = assemble(".bits 8\n.data\n.space 9999", 8).unwrap();
+    assert!(Cpu::new(8).check(&big).unwrap_err().contains("data memory"));
     assert!(assemble(".bits 8\n putc #';' ; comment\n .data\n .asciz \"a;b,c\"", 8).is_ok());
+}
+#[test]
+fn ram_requirement() {
+    let cpu = Cpu::new(8);
+    let fits = assemble(".bits 8\n.ram 8K\n hlt", 8).unwrap();
+    assert!(cpu.check(&fits).is_ok());
+    let too_big = assemble(".bits 8\n.ram 1M\n hlt", 8).unwrap();
+    assert!(cpu.check(&too_big).unwrap_err().contains("RAM"));
+}
+
+#[test]
+fn disk_and_memory_size() {
+    let mut cpu = Cpu::new(32);
+    cpu.disk = Some(Disk::in_memory(4096));
+    let src = ".bits 32
+        dsize a0
+        putn a0
+        msize a0
+        putn a0
+        ldr r1, =0x11223344
+        mov a1, #100
+        dstr r1, [a1]
+        dldr r2, [a1]
+        putn r2
+        dldrb r3, [a1, #1]
+        putn r3
+        mov r4, #255
+        dstrb r4, [a1, #3]
+        dldr r2, [a1]
+        putn r2
+        hlt";
+    assert_eq!(numbers(&mut cpu, src, &[]), [4096, 8192, 0x11223344, 0x33, 0xff223344]);
+}
+
+#[test]
+fn exec_runs_a_file_and_comes_back() {
+    let child = ".bits 8\n mov r0, #7\n mov a0, #3\n str r0, [a0]\n putn r0\n hlt\n";
+    let mut disk = Disk::in_memory(4096);
+    disk.write(0, child.as_bytes());
+    let mut cpu = Cpu::new(16);
+    cpu.disk = Some(disk);
+    let src = format!(
+        ".bits 16
+        mov r5, #1234
+        mov a0, #3
+        mov r1, #99
+        str r1, [a0]
+        mov a1, #0
+        exec r2, a1, #{}
+        putn r2
+        putn r5
+        ldr r3, [a0]
+        putn r3
+        mov a1, #2000
+        exec r2, a1, #4
+        putn r2
+        hlt",
+        child.len()
+    );
+    let (_, io) = run_on(&mut cpu, &src, &[], "");
+    assert_eq!(io.numbers, [7, 0, 1234, 99, 1]);
+}
+
+#[test]
+fn operating_system() {
+    let mut cpu = Cpu::new(32);
+    cpu.disk = Some(Disk::in_memory(8192));
+    let typed = "copy con x.asm\n.bits 8\nputc #'Q'\n.\nasm x\ndir\n";
+    let program = assemble(include_str!("../programs/tdos.asm"), 32).unwrap();
+    cpu.load(&program);
+    let mut io = Test { input: typed.bytes().collect(), ..Test::default() };
+    assert!(cpu.run(&[], Some(1_000_000), &mut io, |_| {}).halted);
+    let text = String::from_utf8_lossy(&io.text).into_owned();
+    assert!(text.contains("asm x\nQ"), "{text}");
+    assert!(text.contains("X.ASM"), "{text}");
+
+    // the file is still there after a restart
+    let mut io = Test { input: "asm x.asm\n".bytes().collect(), ..Test::default() };
+    assert!(cpu.run(&[], Some(1_000_000), &mut io, |_| {}).halted);
+    assert!(String::from_utf8_lossy(&io.text).contains("asm x.asm\nQ"));
 }

@@ -1,4 +1,5 @@
 .bits native
+.ram 8K
 ; Built-in calculator for numbers of any size, split into chunks.
 ; It works at the CPU's own width ("native"), and needs one more constant:
 ;   limbs = chunks per operand, each `bits` wide

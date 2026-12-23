@@ -1,4 +1,5 @@
 .bits 1
+.ram 8K
 ; Text in and out works even on a 1-bit CPU, because characters and pointers
 ; live in the 16-bit a registers.
     mov  a0, #ask

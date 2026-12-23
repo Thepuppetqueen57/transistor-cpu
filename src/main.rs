@@ -2,13 +2,16 @@ mod asm;
 mod calc;
 mod console;
 mod cpu;
+mod devices;
 mod gates;
 mod sim;
 
 use asm::{assemble, register_name, required_bits, Program};
 use console::Console;
 use cpu::{Cpu, Run, MAX_BITS};
+use devices::{max_ram, parse_size, size_text, Disk, MAX_DISK, MIN_DISK, MIN_RAM};
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 const HELP: &str = "\
 Type a sum like 5+5, 58-19, 12*34 or 7/3 to use the built-in calculator. The
@@ -52,6 +55,9 @@ impl Machine {
     }
 
     fn install(&mut self, program: Program) {
+        if let Err(message) = self.cpu.check(&program) {
+            return println!("{message}");
+        }
         self.cpu.load(&program);
         eprintln!(
             "loaded {} instructions ({}-bit program on a {}-bit CPU)",
@@ -204,6 +210,41 @@ fn ask_bits() -> Option<usize> {
     }
 }
 
+/// Ask for a size between `min` and `max`; Enter (or end of input) picks
+/// `default`.
+fn ask_size(question: &str, min: u64, max: u64, default: u64) -> u64 {
+    loop {
+        print!(
+            "{question} ({} to {}, Enter for {}) ",
+            size_text(min),
+            size_text(max - max % (1 << 20).min(max)),
+            size_text(default)
+        );
+        io::stdout().flush().ok();
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+            return default;
+        }
+        match parse_size(&line).filter(|n| (min..=max).contains(n)) {
+            Some(size) => return size,
+            None => println!("Please enter a size in that range, like 8K, 64M or 1G."),
+        }
+    }
+}
+
+/// Open the disk file, or make one if there is none yet.
+fn open_disk(path: &Path, size: Option<u64>) -> Result<Disk, String> {
+    let fail = |e: io::Error| format!("disk {}: {e}", path.display());
+    if path.exists() {
+        return Disk::open(path).map_err(fail);
+    }
+    let size = size.unwrap_or_else(|| {
+        println!("No disk file found at {}", path.display());
+        ask_size("How much storage should it have?", MIN_DISK, MAX_DISK, 1 << 20)
+    });
+    Disk::create(path, size).map_err(fail)
+}
+
 /// Remove `--name value` from the arguments and return the value.
 fn take_option(args: &mut Vec<String>, name: &str) -> Result<Option<String>, String> {
     match args.iter().position(|a| a == name) {
@@ -289,6 +330,19 @@ fn main() {
     let limit = take_option(&mut args, "--limit").unwrap_or_else(|m| fail(m));
     let trace = take_flag(&mut args, "--trace");
     let netlist = take_flag(&mut args, "--netlist");
+    let mut size_option = |name: &str, min: u64, max: u64| {
+        take_option(&mut args, name).unwrap_or_else(|m| fail(m)).map(|text| {
+            parse_size(&text).filter(|n| (min..=max).contains(n)).unwrap_or_else(|| {
+                fail(format!("{name} needs a size from {} to {}", size_text(min), size_text(max)))
+            })
+        })
+    };
+    let ram = size_option("--ram", MIN_RAM, max_ram());
+    let disk_size = size_option("--disk-size", MIN_DISK, MAX_DISK);
+    let disk_path = take_option(&mut args, "--disk")
+        .unwrap_or_else(|m| fail(m))
+        .map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("disk.img"), PathBuf::from);
+    let open = || open_disk(&disk_path, disk_size).unwrap_or_else(|m| fail(m));
 
     let configure = |machine: &mut Machine| {
         machine.trace = trace;
@@ -311,10 +365,21 @@ fn main() {
             .unwrap_or_else(|e| fail(format!("cannot read {}: {e}", args[0])));
         // without --bits, build the CPU the program asks for
         let bits = bits.unwrap_or_else(|| required_bits(&text).unwrap_or_else(|m| fail(m)));
+        let disk = open();
         let mut machine = Machine::new(bits);
+        machine.cpu.disk = Some(disk);
         configure(&mut machine);
         match assemble(&text, bits) {
-            Ok(program) => machine.install(program),
+            Ok(program) => {
+                // without --ram, install what the program asks for
+                let needed = ram.unwrap_or(program.ram.max(MIN_RAM));
+                if needed > max_ram() {
+                    fail(format!("this program needs more than {} of RAM", size_text(max_ram())));
+                }
+                machine.cpu.set_ram(needed);
+                machine.cpu.check(&program).unwrap_or_else(|m| fail(m));
+                machine.install(program);
+            }
             Err(message) => fail(message),
         }
         machine.run();
@@ -322,6 +387,7 @@ fn main() {
     }
     if !args.is_empty() {
         let mut machine = Machine::new(bits.unwrap_or(MAX_BITS));
+        machine.cpu.set_ram(ram.unwrap_or(MIN_RAM));
         machine.calculate(&args.join(" "));
         return;
     }
@@ -329,8 +395,13 @@ fn main() {
     let Some(bits) = bits.or_else(ask_bits) else {
         return;
     };
+    let ram = ram.unwrap_or_else(|| ask_size("How much RAM?", MIN_RAM, max_ram(), 64 << 10));
+    let disk = open();
     let mut machine = Machine::new(bits);
+    machine.cpu.set_ram(ram);
+    machine.cpu.disk = Some(disk);
     configure(&mut machine);
+    println!("{} of RAM, {} disk", size_text(ram), size_text(machine.cpu.disk.as_ref().unwrap().size()));
     println!(
         "{bits}-bit transistor-level CPU: {} transistors, {} wires",
         machine.cpu.circuit.transistors.len(),

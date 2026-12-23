@@ -1,4 +1,5 @@
 .bits 8
+.ram 8K
 ; Guess the number. Shows input, output, subroutines, the stack, and random
 ; numbers made from how long you take to press Enter.
     mov  a0, #intro

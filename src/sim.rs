@@ -111,6 +111,17 @@ impl Circuit {
         self.channels[b].push(id);
     }
 
+    /// The voltage on every wire: the complete state of the chip.
+    pub fn snapshot(&self) -> Vec<bool> {
+        self.value.clone()
+    }
+
+    /// Put every wire back as `snapshot` found it.
+    pub fn restore(&mut self, snapshot: Vec<bool>) {
+        assert_eq!(snapshot.len(), self.value.len());
+        self.value = snapshot;
+    }
+
     pub fn read(&self, n: Node) -> bool {
         self.value[n]
     }

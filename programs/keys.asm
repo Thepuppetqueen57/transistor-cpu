@@ -1,4 +1,5 @@
 .bits 8
+.ram 8K
 .raw
 ; Real-time input: move the @ with w a s d, q quits. Shows .raw (keys arrive
 ; at once), pollc (no waiting), sleep and ANSI cursor control.

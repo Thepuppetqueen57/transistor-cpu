@@ -1,4 +1,5 @@
 .bits 8
+.ram 8K
 ; Prints every prime up to number input 0 (trial division):  --in 30
     in   r5, #0             ; limit
     mov  r1, #1             ; n

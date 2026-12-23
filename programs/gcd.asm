@@ -1,4 +1,5 @@
 .bits 8
+.ram 8K
 ; Greatest common divisor of number inputs 0 and 1:  --in 48,18
     in   r1, #0
     in   r2, #1

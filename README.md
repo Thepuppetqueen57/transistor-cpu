@@ -1,13 +1,15 @@
 # transistor-cpu
 
 A programmable 1 to 128 bit computer simulated at the transistor level. No dependencies.
-Every transistor is an individual object; program memory, data memory,
-registers and the ALU are all built from them. You write ARM-style assembly,
+Every transistor is an individual object; program memory, registers and the
+ALU are all built from them. RAM and the disk are separate devices on the
+CPU's bus, modelled by behaviour, so they can be gigabytes. You write ARM-style assembly,
 the assembler turns it into machine code, and that code is loaded into the
 transistor-built memory and executed.
 
 ```
-cargo run --release                             # asks for the bit width, then a prompt
+cargo run --release                             # asks for width, RAM (and disk), then a prompt
+cargo run --release -- programs/tdos.asm        # boot TransistorDOS
 cargo run --release -- programs/hello.asm       # run a program on the CPU it asks for
 cargo run --release -- --bits 64 prog.asm       # run it on a wider CPU
 cargo run --release -- --in 48,18 --trace programs/gcd.asm
@@ -18,7 +20,8 @@ cargo test --release -- --ignored               # also 128-bit operands on wide 
 ```
 
 Options: `--bits N` (1 to 128), `--in A,B,C` (number inputs), `--trace`,
-`--limit N` (stop after N cycles; there is no limit by default).
+`--limit N` (stop after N cycles; there is no limit by default),
+`--ram SIZE`, `--disk PATH`, `--disk-size SIZE`.
 A program's output goes to stdout; load messages, trace and the register
 summary go to stderr.
 
@@ -40,8 +43,8 @@ width. A `.bits 4` program on a 128-bit CPU still wraps at 15.
 | registers | width | use |
 |---|---|---|
 | `r0` - `r7` | the program's `.bits` | data |
-| `a0` - `a5` | 16 bits, on every CPU | addresses, characters, counters |
-| `sp`, `lr` | 16 bits | stack pointer, return address |
+| `a0` - `a5` | 40 bits, on every CPU | addresses, characters, counters |
+| `sp`, `lr` | 40 bits | stack pointer, return address |
 
 The `a` registers are why a 1-bit program can still print text and call
 subroutines. Which width an instruction uses is decided by its first
@@ -51,8 +54,35 @@ Flags are ARM's **N Z C V**. As on ARM, only `cmp`, `cmn`, `tst` and
 instructions ending in `s` change them, and after a subtraction C=1 means *no*
 borrow.
 
-Memory is 1024 instructions of 32 bits, plus a separate 512 words of data
-(each at least 16 bits). The stack starts at the top of data memory and grows down.
+Program memory is 2048 instructions of 32 bits.
+
+## RAM and disk
+
+**RAM** is separate from program memory. It is addressed in words (at least 40
+bits each, so one word takes `max(bits, 40)` bits, rounded up to bytes). You
+choose its size at startup: 8 KB up to three quarters of the host's RAM. It is
+cleared before each run, and the stack starts at its end. A program states the
+least it needs near the top:
+
+```
+.bits 8
+.ram 16K        ; optional, 8K if left out
+```
+
+When a `.asm` file is run from the command line without `--ram`, it gets what
+it asks for.
+
+**Disk** is the file `disk.img` in the project root. If it does not exist you
+are asked how big to make it (4 KB to 4 GB). Its contents persist between runs.
+Delete the file to start over.
+
+## TransistorDOS
+
+`programs/tdos.asm` is a small MS-DOS style OS: `HELP DIR TYPE COPY DEL REN
+ECHO CLS VER MEM CALC COLOR FORMAT ASM REM EXIT`, plus `.BAT` files. Create a
+file with `COPY CON NAME` and finish with Ctrl-Z or a line holding just `.`.
+`ASM NAME` assembles and runs `NAME.ASM` from the disk. Ctrl-C stops that
+program and returns to the prompt; at the prompt it quits the emulator.
 
 ## Instructions
 
@@ -72,6 +102,14 @@ Memory is 1024 instructions of 32 bits, plus a separate 512 words of data
 | `cbz rn, label` / `cbnz rn, label` | jump if zero / not zero, flags untouched |
 | `bl label` / `bx rm` / `ret` | call, jump to register, return |
 | `hlt` | stop |
+| `dldr rd, [...]` / `dstr rd, [...]` | load / store 4 bytes on the disk (byte address) |
+| `dldrb rd, [...]` / `dstrb rd, [...]` | load / store 1 byte on the disk |
+| `dsize rd` / `msize rd` | size of the disk / RAM in bytes |
+| `exec rd, rn, op2` | assemble and run the source at disk address rn, op2 bytes long |
+
+`exec` raises a pin, and the loader outside the chip does the assembling. It
+saves the chip and RAM, runs the new program with fresh RAM, then restores the
+caller. rd gets 0 (ran), 1 (could not start) or 2 (stopped with Ctrl-C).
 
 Add `s` to an arithmetic, logic or shift instruction to set the flags. With two
 operands the destination is also the first source: `add r0, #1`.
@@ -121,10 +159,9 @@ Colours and cursor movement are ANSI codes: `\e` in a string.
 
 ## Limits
 
-Any terminal program is possible only within the memory above and the terminal:
-there are no files or command-line arguments. The simulator is also slow, on the
-order of a couple of thousand instructions per second on an 8-bit CPU and several
-times slower at 128 bits, so keep interactive programs small.
+There are no command-line arguments, and programs started with `exec` read 0
+from every `in` port. The simulator is slow, on the order of hundreds to a
+couple of thousand instructions per second, so keep interactive programs small.
 
 ## Files
 
@@ -134,6 +171,7 @@ times slower at 128 bits, so keep interactive programs small.
 | `src/gates.rs` | CMOS gates, muxes, decoder, adder, latches, flip-flops, memory |
 | `src/cpu.rs` | registers, ALU, shifter, flags, program counter, memories |
 | `src/asm.rs` | the assembler |
+| `src/devices.rs` | RAM and disk |
 | `src/console.rs` | terminal input and output |
 | `src/calc.rs` | calculator front end |
 | `src/main.rs` | command line and prompt |

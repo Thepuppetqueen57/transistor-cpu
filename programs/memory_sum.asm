@@ -1,4 +1,5 @@
 .bits 6
+.ram 8K
 ; Stores the first six squares in data memory, then adds them up. Prints 55.
     mov  a0, #table
     mov  r2, #0             ; i*i

@@ -1,4 +1,5 @@
 .bits 4
+.ram 8K
 ; Prints Fibonacci numbers until the next one would not fit in .bits bits.
 ; Change .bits to 32 or 128 to see it go further.
     mov  r1, #0             ; previous

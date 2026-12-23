@@ -6,6 +6,7 @@
 //!   [15:0] immediate / branch target, or rm in [3:0]
 //! For `b<cond>` the rd field holds the condition.
 
+use crate::devices::{parse_size, MIN_RAM};
 use std::collections::HashMap;
 
 pub const OP_HLT: u32 = 0;
@@ -39,12 +40,21 @@ pub const OP_PUTN: u32 = 27;
 pub const OP_GETC: u32 = 28;
 pub const OP_POLLC: u32 = 29;
 pub const OP_SLEEP: u32 = 30;
-pub const OP_COUNT: usize = 31;
+pub const OP_DLDR: u32 = 31;
+pub const OP_DSTR: u32 = 32;
+pub const OP_DLDRB: u32 = 33;
+pub const OP_DSTRB: u32 = 34;
+pub const OP_DSIZE: u32 = 35;
+pub const OP_MSIZE: u32 = 36;
+pub const OP_EXEC: u32 = 37;
+pub const OP_COUNT: usize = 38;
 
-pub const PC_BITS: usize = 10;
+pub const PC_BITS: usize = 11;
 pub const PROGRAM_WORDS: usize = 1 << PC_BITS;
-pub const RAM_BITS: usize = 9;
-pub const RAM_WORDS: usize = 1 << RAM_BITS;
+/// Width of the address registers a0-a5, sp and lr.
+pub const ADDR_BITS: usize = 40;
+/// The most data words a program can declare.
+const DATA_WORDS: usize = 1 << 20;
 pub const HLT_WORD: u32 = OP_HLT << 26;
 
 pub const SP: u32 = 14;
@@ -72,6 +82,8 @@ pub struct Program {
     /// `.raw`: deliver key presses one at a time, without echo.
     pub raw: bool,
     pub words: Vec<u32>,
+    /// `.ram`: the least RAM, in bytes, the program needs.
+    pub ram: u64,
     /// Initial contents of data memory, from address 0.
     pub data: Vec<u128>,
     /// `lines[address]` is (source line number, instruction text).
@@ -333,7 +345,7 @@ fn expand(
                 // a label that is not defined yet: an address, so one mov is enough
                 Err(_) => vec![make("mov", &[d, expr])],
                 Ok(value) => {
-                    let value = value.fit(if rd < 8 { bits } else { 16 })?;
+                    let value = value.fit(if rd < 8 { bits } else { ADDR_BITS })?;
                     let mut shift = 112;
                     while shift > 0 && value >> shift == 0 {
                         shift -= 16;
@@ -446,7 +458,7 @@ fn encode(item: &Item, names: &Names, bits: usize) -> Result<u32, String> {
             Err(format!("'{m}' needs {n} operand(s), found {}", ops.len()))
         }
     };
-    let width = |r: u32| if r < 8 { bits } else { 16 };
+    let width = |r: u32| if r < 8 { bits } else { ADDR_BITS };
     let target = |token: &str| -> Result<u32, String> {
         let t = evaluate(token, names)?.plain()?;
         if t < PROGRAM_WORDS as u128 {
@@ -497,6 +509,29 @@ fn encode(item: &Item, names: &Names, bits: usize) -> Result<u32, String> {
             f.op = if m == "ldr" { OP_LDR } else { OP_STR };
             f.rd = need_register(ops[0])?;
             address(&mut f, ops[1], names)?;
+        }
+        "dldr" | "dstr" | "dldrb" | "dstrb" => {
+            count(2)?;
+            f.op = match m {
+                "dldr" => OP_DLDR,
+                "dstr" => OP_DSTR,
+                "dldrb" => OP_DLDRB,
+                _ => OP_DSTRB,
+            };
+            f.rd = need_register(ops[0])?;
+            address(&mut f, ops[1], names)?;
+        }
+        "dsize" | "msize" => {
+            count(1)?;
+            f.op = if m == "dsize" { OP_DSIZE } else { OP_MSIZE };
+            f.rd = need_register(ops[0])?;
+        }
+        "exec" => {
+            count(3)?;
+            f.op = OP_EXEC;
+            f.rd = need_register(ops[0])?;
+            f.rn = need_register(ops[1])?;
+            second(&mut f, ops[2], 16, names)?;
         }
         "hlt" => count(0)?,
         "bl" => {
@@ -620,7 +655,7 @@ pub fn assemble_with(source: &str, cpu_bits: usize, extra: &[(&str, u128)]) -> R
         names.constants.insert(name.to_string(), *value);
     }
 
-    let mut program = Program { bits, ..Program::default() };
+    let mut program = Program { bits, ram: MIN_RAM, ..Program::default() };
     let mut items: Vec<Item> = Vec::new();
     // data values are worked out at the end, when all labels are known
     let mut data: Vec<(usize, Option<String>)> = Vec::new();
@@ -659,6 +694,10 @@ pub fn assemble_with(source: &str, cpu_bits: usize, extra: &[(&str, u128)]) -> R
                 ".bits" if !seen_bits => seen_bits = true,
                 ".bits" => return Err(fail(".bits appears twice".into())),
                 ".raw" => program.raw = true,
+                ".ram" => {
+                    program.ram = parse_size(rest)
+                        .ok_or_else(|| fail("use .ram SIZE, like .ram 8K or .ram 2M".into()))?;
+                }
                 ".data" => in_data = true,
                 ".text" => in_data = false,
                 ".equ" => {
@@ -689,8 +728,8 @@ pub fn assemble_with(source: &str, cpu_bits: usize, extra: &[(&str, u128)]) -> R
                 }
                 ".space" => {
                     let n = evaluate(rest, &names).and_then(Value::plain).map_err(fail)?;
-                    if n > RAM_WORDS as u128 {
-                        return Err(fail(format!("data memory holds only {RAM_WORDS} words")));
+                    if n > DATA_WORDS as u128 {
+                        return Err(fail(format!("data memory is limited to {DATA_WORDS} words here")));
                     }
                     data.extend((0..n).map(|_| (line, None)));
                 }
@@ -712,15 +751,15 @@ pub fn assemble_with(source: &str, cpu_bits: usize, extra: &[(&str, u128)]) -> R
             items.len()
         ));
     }
-    if data.len() > RAM_WORDS {
-        return Err(format!("data needs {} words but memory holds {RAM_WORDS}", data.len()));
+    if data.len() > DATA_WORDS {
+        return Err(format!("data memory is limited to {DATA_WORDS} words here"));
     }
 
     for (line, expr) in data {
         let value = match expr {
             None => 0,
             Some(expr) => evaluate(&expr, &names)
-                .and_then(|v| v.fit(bits.max(16)))
+                .and_then(|v| v.fit(bits.max(ADDR_BITS)))
                 .map_err(|e| format!("line {line}: {e}"))?,
         };
         program.data.push(value);
