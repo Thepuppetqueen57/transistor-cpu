@@ -6,6 +6,7 @@ mod devices;
 mod gates;
 mod host;
 mod sim;
+mod tlang;
 
 use asm::{assemble, register_name, required_bits, Program};
 use console::Console;

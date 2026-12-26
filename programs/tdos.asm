@@ -7,9 +7,11 @@
 ;     cargo run --release -- programs/tdos.asm
 ;
 ; Commands: HELP DIR TYPE COPY DEL REN ECHO CLS VER MEM CALC COLOR
-;           FORMAT ASM IMPORT EXPORT REM EXIT, and batch files (NAME or
-;           NAME.BAT).
+;           FORMAT ASM TLANG IMPORT EXPORT REM EXIT, and batch files (NAME
+;           or NAME.BAT).
 ;           ASM file assembles and runs an assembly program from the disk.
+;           TLANG file.t --RUN transpiles a T program and runs it;
+;           TLANG file.t out.asm transpiles it into an assembly file.
 ;           IMPORT name host-file copies a file from the host computer onto
 ;           the disk; EXPORT name host-file copies a disk file out to it.
 ;           AUTOEXEC.BAT runs at boot.
@@ -39,6 +41,7 @@
 .equ HOST_SIZE, 0               ; host operations (see `host` in the README)
 .equ HOST_IMPORT, 1
 .equ HOST_EXPORT, 2
+.equ HOST_TRANSPILE, 3          ; turns a T program into assembly (TLANG)
 .equ IBUF_MAX, 128        ; most numbers ASM passes to a program
 
 boot:
@@ -659,6 +662,156 @@ asm_args_done:
     exec r0, a2, a3             ; the machine comes back here afterwards
     b    main
 
+; ---------------------------------------------------------------- TLANG
+; TLANG file.t --RUN [numbers]: transpile the T program, then run it at once.
+;     Nothing is saved: the assembly sits in the free space at the end of the
+;     disk, and `exec` runs it from there.
+; TLANG file.t out.asm: transpile it and save the assembly as out.asm.
+; The transpiling is done by the `host` instruction, which also reads the
+; imports. Its output goes into the free space first, so a file is only made
+; when the program compiled. The numbers go to the program's `in` ports.
+cmd_tlang:
+    bl   skip_spaces
+    mov  a4, a5
+    bl   first_name             ; name1: the T file, .T added if it has no ext
+    mov  a0, #name1
+    mov  a3, #s_ext_t
+    bl   add_ext
+    bl   skip_spaces
+    mov  a4, a5
+    cbz  a2, syntax             ; needs --RUN or an output name
+    bl   second_name            ; name2: --RUN, or the output file
+    mov  a0, #name2
+    ldr  r0, [a0]
+    ldr  r1, =0x55522D2D        ; "--RU"
+    cmp  r0, r1
+    bne  tl_save
+    ldr  r0, [a0, #1]
+    cmp  r0, #'N'
+    bne  tl_save
+
+tl_run:
+    mov  a0, #ibuf              ; the numbers after --RUN, as ASM takes them
+    mov  r0, #0
+    str  r0, [a0]
+tl_args:
+    bl   skip_spaces
+    cbz  a2, tl_args_done
+    bl   number
+    mov  a0, #ibuf
+    ldr  a2, [a0]
+    cmp  a2, #IBUF_MAX
+    bhs  overflow
+    add  a3, a0, a2
+    add  a3, a3, #1
+    str  r0, [a3]
+    add  a2, a2, #1
+    str  a2, [a0]
+    b    tl_args
+tl_args_done:
+    bl   tl_build
+    mov  a0, #ibuf
+    inputs a0
+    mov  a0, #D_FREE
+    dldr a2, [a0]               ; the assembly starts at the end of the files
+    mov  a0, #wlen
+    ldr  a3, [a0]
+    exec r0, a2, a3             ; the machine comes back here afterwards
+    b    main
+
+tl_save:
+    mov  a0, #name2             ; .ASM added if the output name has no ext
+    mov  a3, #s_ext_asm
+    bl   add_ext
+    bl   skip_spaces
+    cbnz a2, syntax             ; nothing may follow the output name
+    bl   tl_build               ; compile first: a wrong program changes nothing
+    mov  a0, #name2
+    bl   find
+    cbz  a1, tl_commit          ; a new name
+    mov  a4, a1
+    mov  a0, #name1
+    bl   find
+    cmp  a1, a4
+    beq  duplicate              ; the output would be the program itself
+    mov  a1, a4
+    bl   delete                 ; an old file of that name is replaced
+    bl   tl_build               ; the disk has changed: compile again
+tl_commit:
+    bl   copy_commit            ; make the entry, as COPY does
+
+; Transpile the T file name1 into the free space at the end of the disk. Its
+; length is left in wlen. A wrong program prints its message and goes to main.
+tl_build:
+    push {lr}
+    mov  a2, #0                 ; the name, one character per word, for messages
+tl_name:
+    cmp  a2, #12
+    bhs  tl_name_done
+    lsr  a1, a2, #2
+    mov  a3, #name1
+    add  a3, a3, a1
+    ldr  r0, [a3]
+    and  r1, a2, #3
+    lsl  r1, r1, #3
+    lsr  r0, r0, r1
+    and  r0, r0, #255
+    mov  a3, #tname
+    add  a3, a3, a2
+    str  r0, [a3]
+    add  a2, a2, #1
+    b    tl_name
+tl_name_done:
+    mov  a0, #name1
+    bl   find
+    cbz  a1, no_file
+    dldr a3, [a1, #E_START]     ; the T program on the disk
+    dldr a4, [a1, #E_LEN]
+    mov  a0, #hblock
+    mov  r0, #HOST_TRANSPILE
+    str  r0, [a0]
+    str  a3, [a0, #1]
+    str  a4, [a0, #2]
+    mov  r0, #tname
+    str  r0, [a0, #3]
+    mov  a2, #D_FREE
+    dldr r0, [a2]
+    str  r0, [a0, #4]           ; the assembly goes at the end of the files
+    host r0, a0
+    cbnz r0, main
+    mov  a0, #hblock
+    ldr  r0, [a0, #2]           ; how long the assembly is
+    mov  a0, #wlen
+    str  r0, [a0]
+    pop  {pc}
+
+; Add the extension at [a3] (one character per word, 0 ends it) to the name at
+; a0, whose length is a1 -- unless the word from a4 to a5 has a dot already.
+; Uses a2, a3, a4, r0-r2.
+add_ext:
+    push {lr}
+    push {a3}
+    mov  a2, a4
+ext_scan:
+    cmp  a2, a5
+    bhs  ext_add
+    ldr  r0, [a2]
+    add  a2, a2, #1
+    cmp  r0, #'.'
+    bne  ext_scan
+    pop  {a3}                   ; it has one: nothing to add
+    pop  {pc}
+ext_add:
+    pop  {a4}                   ; a4 = the extension
+ext_loop:
+    ldr  a2, [a4]
+    cbz  a2, ext_done
+    bl   pack
+    add  a4, a4, #1
+    b    ext_loop
+ext_done:
+    pop  {pc}
+
 ; ---------------------------------------------------------------- CALC
 ; CALC a+b, a-b, a*b (or axb), a/b   on 32-bit whole numbers
 cmd_calc:
@@ -1085,7 +1238,7 @@ s_prompt:   ; "A:\\>"
 s_ver:      ; "TransistorDOS 2.0\n"
     .word 0x6E617254, 0x74736973, 0x4F44726F, 0x2E322053, 0x00000A30
 s_help:     ; the help text (one character per word)
-    .asciz "DIR  TYPE f  DEL f  REN a b  COPY a b\nCOPY CON f (end: Ctrl-Z)  ASM f\nIMPORT name hostfile  EXPORT name hostfile\nECHO  CLS  VER  MEM  COLOR 0-7  FORMAT\nCALC 6*7  REM  EXIT  batchfile\n"
+    .asciz "DIR  TYPE f  DEL f  REN a b  COPY a b\nCOPY CON f (end: Ctrl-Z)  ASM f\nTLANG f.t --RUN  TLANG f.t out.asm\nIMPORT name hostfile  EXPORT name hostfile\nECHO  CLS  VER  MEM  COLOR 0-7  FORMAT\nCALC 6*7  REM  EXIT  batchfile\n"
 s_cls:      ; "\x1b[2J\x1b[H"
     .word 0x4A325B1B, 0x00485B1B
 s_bad:      ; "Bad command or file name\n"
@@ -1122,6 +1275,10 @@ s_disk:     ; "Disk: "
     .word 0x6B736944, 0x0000203A
 s_rem:      ; " r "
     .word 0x00207220
+s_ext_t:    ; ".T", one character per word (as add_ext reads it)
+    .word '.', 'T', 0
+s_ext_asm:  ; ".ASM"
+    .word '.', 'A', 'S', 'M', 0
 
 ; --- command table: name (2 words), handler ---
 commands:
@@ -1139,6 +1296,7 @@ commands:
     .word 0x4F4C4F43, 0x00000052, cmd_color    ; COLOR
     .word 0x4D524F46, 0x00005441, cmd_format   ; FORMAT
     .word 0x004D5341, 0x00000000, cmd_asm      ; ASM
+    .word 0x4E414C54, 0x00000047, cmd_tlang    ; TLANG
     .word 0x4F504D49, 0x00005452, cmd_import   ; IMPORT
     .word 0x4F505845, 0x00005452, cmd_export   ; EXPORT
     .word 0x004D4552, 0x00000000, main         ; REM
@@ -1154,7 +1312,8 @@ stacktop: .word 0
 dirend: .word 0                 ; disk address just past the directory
 wlen:   .word 0                 ; bytes written to the new file
 batch:  .word 0, 0              ; running batch file: entry, position
-hblock: .space 4               ; control block for the `host` instruction
+hblock: .space 5               ; control block for the `host` instruction
+tname:  .space 13              ; the name of the T file, for its messages
 ibuf:   .space IBUF_MAX+1       ; ASM numbers: a count, then the numbers
 name1:  .space 3
 name2:  .space 3
